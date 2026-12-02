@@ -42,9 +42,14 @@ zones). The light fades between frames, so motion looks smooth.
 - **Survives restarts**: it picks the running look back up after a redeploy.
 - One Python file, two dependencies (`paho-mqtt`, `PyYAML`), about 30 MB of RAM and 2 % of a CPU core.
 
-| Web page | On a phone |
-|---|---|
-| ![The web page: live strip view, tabs per group of looks, look buttons](docs/images/web-desktop.png) | ![The web page on a phone](docs/images/web-phone.png) |
+![The web page: a live view of the strip, a tab per group of looks, and look buttons in each look's colors](docs/images/web-desktop.png)
+
+<p align="center">
+  <img src="docs/images/web-phone.png" alt="The web page on a phone" height="560">
+  &nbsp;&nbsp;
+  <img src="docs/images/home-assistant-device.png" alt="The Eave effects engine device in Home Assistant: Look select, Effect, Holiday look tonight, Status" height="560">
+</p>
+<p align="center"><sub>The web page on a phone, and the device eave-fx creates in Home Assistant.</sub></p>
 
 ## Quick start (Docker)
 
@@ -120,8 +125,6 @@ with a **Look** select, **Brightness**, **Holiday look tonight**, **Effect** and
 [homeassistant/README.md](homeassistant/README.md) for a dashboard card, holiday looks at sunset,
 a welcome light, and `FX_LOOK_MODE=homeassistant` for setups where your own scripts should stay in
 charge.
-
-<img src="docs/images/home-assistant-device.png" alt="The Eave effects engine device in Home Assistant" width="360">
 
 ## Configuration
 
