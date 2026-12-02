@@ -110,7 +110,8 @@ def scene(bg, frame, pts, label, tf, sf):
 
 def demo_gif():
     looks = fx.Looks(os.path.join(os.path.dirname(HERE), "looks.yaml"))
-    order = ["candy_cane_chase", "christmas_flash", "rainbow_wipe", "christmas_twinkle", "rainbow", "flame"]
+    order = ["candy_cane_chase", "blue_white_chase", "color_changing_bulbs", "multicolor_chase", "rainbow_wipe",
+             "multicolor_shuffle"]
     pts, bg = roofline(), background()
     tf, sf = font(20, True), font(15)
     frames, prev, secs, xfade = [], None, 3.0, 1.0
@@ -150,13 +151,15 @@ def effects_png():
             ("show", [[255, 0, 0], [0, 160, 0]]), ("wipe", [[255, 0, 0], [0, 160, 0]]),
             ("scanner", [[255, 0, 0], [0, 160, 0]]), ("ripple", [[255, 150, 190], [120, 180, 255], [120, 255, 170]]),
             ("marquee", [[255, 0, 0], [0, 160, 0]]), ("wave", [[0, 90, 255], [0, 200, 200]]),
+            ("cycle", [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]]),
+            ("shuffle", [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]]),
             ("static", [[255, 0, 0], [0, 160, 0], "white"])]
     rw, rh, left, pad = 1100, 44, 150, 24
     img = Image.new("RGB", (rw, pad * 2 + rh * len(rows)), (13, 16, 21))
     d = ImageDraw.Draw(img)
     tf = font(17, True)
     for r, (name, cols) in enumerate(rows):
-        cmd = {"effect": name, "brightness": 85, "block": 3}
+        cmd = {"effect": name, "brightness": 85, "block": 1 if name in ("cycle", "shuffle") else 3}
         if cols:
             cmd["colors"] = cols
         eff = fx.EFFECTS[name](ZONES, cmd)

@@ -1,11 +1,11 @@
 # eave-fx
 
 **Smooth, local light effects for LIFX permanent outdoor lights and other multizone strips.**
-Twinkle, meteor, chase, flash, waves and 11 more, running on your own server at 12 frames a
+Twinkle, meteor, chase, flash, color-changing bulbs and 13 more, running on your own server at 12 frames a
 second. No phone app has to stay open, and nothing goes through the cloud. Home Assistant is the
 remote.
 
-![A house with eave lights cycling through Candy cane chase, Christmas flash, Rainbow wipe, Christmas twinkle, Rainbow and Flame](docs/images/demo.gif)
+![A house with eave lights cycling through Candy cane chase, Blue & white chase, Color-changing bulbs, Multicolor chase, Rainbow wipe and Multicolor shuffle](docs/images/demo.gif)
 
 <sub>Rendered from the engine's own effect code. The two unlit bulbs on the left eave are "dark zones".</sub>
 
@@ -24,10 +24,11 @@ zones). The light fades between frames, so motion looks smooth.
 
 ## Features
 
-- **16 effects**: twinkle, meteor, flame, candles (flicker), chase, glitter chase, fade, rainbow,
-  breathe, light show, wipe, scanner, ripple, marquee flash, waves and static patterns.
-- **58 ready-made looks** in one file, [`looks.yaml`](looks.yaml): Christmas, candy cane, Halloween,
-  4th of July, pastels, sports colors and more. Add your own in a line of YAML.
+- **18 effects**: twinkle, meteor, flame, candles (flicker), chase, glitter chase, fade, rainbow,
+  breathe, light show, wipe, scanner, ripple, marquee flash, waves, color-changing bulbs, shuffle
+  and static patterns.
+- **70 ready-made looks** in one file, [`looks.yaml`](looks.yaml): candy cane, classic multicolor bulbs,
+  blue & white, Halloween, 4th of July, pastels, sports colors and more. Add your own in a line of YAML.
 - **Holiday calendar**: tonight's look comes from the calendar (Christmas looks take turns night by
   night; Easter and Thanksgiving dates are worked out each year).
 - **Dark zones** stay dark in every effect.
@@ -95,6 +96,8 @@ python eave_fx.py --host 192.168.1.50 --test twinkle --seconds 20 --colors '[270
 | `ripple` | Drops land at random and spread out as rings of color | a drop every ~0.8 s |
 | `marquee` | Classic flashing Christmas lights: alternate blocks blink | 2 flashes a second |
 | `wave` | Brightness rolls along the strip in waves | 10 zones a second |
+| `cycle` | Old-style color-changing bulbs: each bulb fades through the colors, a step ahead of its neighbor | 3 s per color |
+| `shuffle` | Random bulbs fade to a new color, never matching their neighbors | about 6 bulbs a second |
 | `static` | A plain repeating pattern | |
 
 ## Looks
@@ -110,7 +113,7 @@ looks:
 | Key | |
 |---|---|
 | `colors` | `[r, g, b]`, `"white"` (a soft white that sits well next to colors) or a kelvin number like `2700` (true white when every zone is white) |
-| `block` | Zones per color before the pattern repeats (default 3) |
+| `block` | Zones per color before the pattern repeats (default 3). `1` gives every bulb its own color, like a string of classic multicolor bulbs |
 | `speed` | 1.0 is normal; 2 is twice as fast; negative runs the other way |
 | `brightness` | 1-100; otherwise the Brightness setting |
 | `group`, `icon`, `swatch` | Where and how the look shows on the web page |

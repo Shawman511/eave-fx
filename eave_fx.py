@@ -623,7 +623,11 @@ class Shuffle(Effect):
     def __init__(self, n, cmd):
         super().__init__(n, cmd)
         m = len(self.pal)
-        self.idx = [(i // self.block) % m for i in range(n)]
+        # Start already shuffled: random colors, each different from the bulb before it.
+        self.idx = []
+        for i in range(n):
+            prev = self.idx[i - 1] if i else None
+            self.idx.append(random.choice([k for k in range(m) if k != prev] or [0]))
         self.src = [self.pal[k] for k in self.idx]
         self.f = [1.0] * n
 
