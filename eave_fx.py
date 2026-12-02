@@ -1436,8 +1436,12 @@ main{padding-top:18px;padding-bottom:40px}
 .look{position:relative;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:16px;padding:16px 10px 0;text-align:center;cursor:pointer;font:inherit;display:flex;flex-direction:column;align-items:center;gap:8px;overflow:hidden;min-height:112px;transition:border-color .15s,transform .15s}
 .look:hover{border-color:var(--accent);transform:translateY(-1px)}
 .look.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
-.look .mdi{font-size:30px;line-height:1;filter:drop-shadow(0 0 8px var(--glow))}
+.look .mdi{font-size:36px;line-height:1;filter:drop-shadow(0 0 8px var(--glow))}
 .look .nm{font-size:14px;font-weight:500}
+.look .mdi.multi{color:transparent!important;-webkit-background-clip:text;background-clip:text;background-size:200% 100%;filter:drop-shadow(0 0 6px var(--glow))}
+.look.on .mdi.multi{animation:drift 3s linear infinite}
+@keyframes drift{from{background-position:0 0}to{background-position:-100% 0}}
+@media (prefers-reduced-motion: reduce){.look.on .mdi.multi{animation:none}}
 .look .live{position:absolute;top:8px;right:10px;font-size:11px;color:var(--accent);font-weight:700;letter-spacing:.4px}
 .star{position:absolute;top:4px;left:4px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;border-radius:10px;font-size:20px;opacity:.55}
 .star:hover{opacity:1;background:#ffffff10}
@@ -1484,6 +1488,10 @@ function grid(){
     const ic=document.createElement("i"),cls=(l.icon||"").startsWith("mdi:")?"mdi-"+l.icon.slice(4):(FALLBACK[l.effect]||"mdi-palette");
     ic.className="mdi "+(l.id==="off"?"mdi-power":l.id==="normal"?"mdi-home-lightbulb":cls);
     const c=l.id==="off"?"var(--muted)":mainColor(l);ic.style.color=c;ic.style.setProperty("--glow",c.startsWith("var")?"transparent":c+"66");
+    const sw0=l.swatch||[];
+    if(sw0.length>1){  // paint the glyph in the look's own colors: hard-edged diagonal bands, repeated so it can drift
+      const cols=sw0.concat(sw0),n=cols.length,st=cols.map((col,i)=>col+" "+(i*100/n).toFixed(2)+"% "+((i+1)*100/n).toFixed(2)+"%");
+      ic.classList.add("multi");ic.style.backgroundImage="linear-gradient(120deg,"+st.join(",")+")"}
     const nm=document.createElement("span");nm.className="nm";nm.textContent=l.name;
     const sw=document.createElement("span");sw.className="sw";(l.swatch||[]).forEach(col=>{const s=document.createElement("span");s.style.background=col;sw.append(s)});
     b.append(ic,nm,sw);
