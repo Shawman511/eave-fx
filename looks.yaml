@@ -1,0 +1,90 @@
+# eave-fx looks: every look the engine knows, the favorites and the holiday calendar.
+# Edit this file and restart the engine (docker compose restart). The Look select in Home
+# Assistant, the web page and the status widget all read it.
+#
+# Each look: id, name, group (a tab on the web page), icon (mdi:...), effect (see the README),
+# colors ([r,g,b], "white" or a kelvin number), and optional block (zones per color, default 3),
+# speed (default 1.0, negative reverses), brightness (1-100), swatch (CSS colors for buttons).
+# Built in, not listed here: "normal" (Normal (white)) and "off" (Lights off).
+
+# Buttons on the status widget (at most 8) and the Favorites tab.
+favorites: [normal, christmas_chase, candy_cane_chase, christmas_twinkle, christmas_meteor, christmas_flash, candy_cane_twinkle, "off"]
+
+# Holiday calendar: tonight's look (the "Holiday look tonight" sensor) comes from the matching
+# entry; looks take turns night by night. Dates are MM-DD, or easter / thanksgiving (US) with an
+# offset in days (thanksgiving-3 = the Monday before). A range may wrap the new year.
+calendar:
+  - {name: Christmas, from: "11-28", to: "12-26", looks: [christmas_chase, candy_cane_chase, christmas_twinkle, christmas_meteor, christmas_flash, candy_cane_twinkle, christmas_waves, christmas_light_show, christmas_glitter, candy_cane_meteor]}
+  - {name: New Year, from: "12-27", to: "01-01", looks: [new_years, light_show, rainbow_meteor]}
+  - {name: Valentine's, from: "02-07", to: "02-14", looks: [valentines, pink_breathe]}
+  - {name: St. Patrick's, from: "03-14", to: "03-17", looks: [st_patricks]}
+  - {name: Easter, from: easter-6, to: easter, looks: [easter_spring, pastel_twinkle, pastel_fade]}
+  - {name: 4th of July, from: "07-01", to: "07-04", looks: [4th_of_july]}
+  - {name: Halloween, from: "10-15", to: "10-31", looks: [halloween, spooky, flame]}
+  - {name: Thanksgiving, from: thanksgiving-3, to: thanksgiving, looks: [thanksgiving, autumn]}
+
+looks:
+  # Smooth effects
+  - {id: twinkle, name: "Twinkle", group: "Smooth effects", icon: "mdi:shimmer", effect: twinkle, colors: [2700], block: 1, swatch: ["#ffc58a"]}
+  - {id: pastel_twinkle, name: "Pastel twinkle", group: "Smooth effects", icon: "mdi:creation", effect: twinkle, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255], [255, 230, 120]], block: 3, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)", "rgb(255,230,120)"]}
+  - {id: christmas_twinkle, name: "Christmas twinkle", group: "Smooth effects", icon: "mdi:pine-tree", effect: twinkle, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: meteor, name: "Meteor", group: "Smooth effects", icon: "mdi:meteor", effect: meteor, colors: [[120, 180, 255], "white"], swatch: ["rgb(120,180,255)", "#fff4e6"]}
+  - {id: rainbow_meteor, name: "Rainbow meteor", group: "Smooth effects", icon: "mdi:weather-night", effect: meteor, colors: [[255, 0, 0], [255, 140, 0], [255, 230, 0], [0, 200, 0], [0, 80, 255], [150, 0, 255]], swatch: ["rgb(255,0,0)", "rgb(255,140,0)", "rgb(255,230,0)", "rgb(0,200,0)", "rgb(0,80,255)", "rgb(150,0,255)"]}
+  - {id: flame, name: "Flame", group: "Smooth effects", icon: "mdi:fire", effect: flame, swatch: ["#ff3000", "#ff8a00", "#ffd000"]}
+  - {id: candles, name: "Candles", group: "Smooth effects", icon: "mdi:candle", effect: flicker, colors: [2200], swatch: ["#ffc58a"]}
+  - {id: spooky, name: "Spooky", group: "Smooth effects", icon: "mdi:ghost", effect: flicker, colors: [[255, 90, 0], [130, 0, 200], [60, 255, 60]], block: 4, speed: 1.5, swatch: ["rgb(255,90,0)", "rgb(130,0,200)", "rgb(60,255,60)"]}
+  - {id: rainbow, name: "Rainbow", group: "Smooth effects", icon: "mdi:looks", effect: rainbow, swatch: ["rgb(255,0,0)", "rgb(255,140,0)", "rgb(255,230,0)", "rgb(0,200,0)", "rgb(0,80,255)", "rgb(150,0,255)"]}
+  - {id: pink_breathe, name: "Pink breathe", group: "Smooth effects", icon: "mdi:heart-pulse", effect: breathe, colors: [[255, 130, 180], "white"], block: 3, swatch: ["rgb(255,130,180)", "#fff4e6"]}
+  # More effects
+  - {id: pastel_ripple, name: "Pastel ripple", group: "More effects", icon: "mdi:water-outline", effect: ripple, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255]], block: 3, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)"]}
+  - {id: ocean_waves, name: "Ocean waves", group: "More effects", icon: "mdi:waves", effect: wave, colors: [[0, 90, 255], [0, 200, 200]], block: 6, swatch: ["rgb(0,90,255)", "rgb(0,200,200)"]}
+  - {id: red_scanner, name: "Red scanner", group: "More effects", icon: "mdi:arrow-left-right", effect: scanner, colors: [[255, 0, 0]], block: 1, swatch: ["rgb(255,0,0)"]}
+  - {id: rainbow_wipe, name: "Rainbow wipe", group: "More effects", icon: "mdi:format-paint", effect: wipe, colors: [[255, 0, 0], [255, 140, 0], [255, 230, 0], [0, 200, 0], [0, 90, 255], [150, 0, 255]], block: 3, swatch: ["rgb(255,0,0)", "rgb(255,140,0)", "rgb(255,230,0)", "rgb(0,200,0)", "rgb(0,90,255)", "rgb(150,0,255)"]}
+  - {id: warm_glitter, name: "Warm glitter", group: "More effects", icon: "mdi:creation-outline", effect: glitter, colors: [2200, 2700], block: 4, swatch: ["#ffb46b", "#ffc58a"]}
+  - {id: warm_flash, name: "Warm flash", group: "More effects", icon: "mdi:string-lights", effect: marquee, colors: [2700], block: 2, swatch: ["#ffc58a"]}
+  # Holidays
+  - {id: christmas, name: "Christmas", group: "Holidays", icon: "mdi:pine-tree", effect: static, colors: [[255, 0, 0], [0, 160, 0], "white"], block: 4, swatch: ["rgb(255,0,0)", "rgb(0,160,0)", "#fff4e6"]}
+  - {id: holly, name: "Holly", group: "Holidays", icon: "mdi:leaf", effect: static, colors: [[0, 160, 0], [255, 0, 0]], block: 4, swatch: ["rgb(0,160,0)", "rgb(255,0,0)"]}
+  - {id: santa, name: "Santa", group: "Holidays", icon: "mdi:gift", effect: static, colors: [[255, 0, 0], "white"], block: 4, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: red_green, name: "Red & green", group: "Holidays", icon: "mdi:candycane", effect: static, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: hanukkah, name: "Hanukkah", group: "Holidays", icon: "mdi:candelabra", effect: static, colors: [[0, 60, 255], "white"], block: 4, swatch: ["rgb(0,60,255)", "#fff4e6"]}
+  - {id: 4th_of_july, name: "4th of July", group: "Holidays", icon: "mdi:flag", effect: static, colors: [[220, 0, 0], "white", [0, 40, 220]], block: 3, swatch: ["rgb(220,0,0)", "#fff4e6", "rgb(0,40,220)"]}
+  - {id: new_years, name: "New Year's", group: "Holidays", icon: "mdi:party-popper", effect: static, colors: [[255, 170, 0], "white"], block: 2, swatch: ["rgb(255,170,0)", "#fff4e6"]}
+  - {id: valentines, name: "Valentine's", group: "Holidays", icon: "mdi:heart", effect: static, colors: [[255, 0, 40], [255, 80, 150]], block: 4, swatch: ["rgb(255,0,40)", "rgb(255,80,150)"]}
+  - {id: st_patricks, name: "St. Patrick's", group: "Holidays", icon: "mdi:clover", effect: static, colors: [[0, 180, 0], "white"], block: 4, swatch: ["rgb(0,180,0)", "#fff4e6"]}
+  - {id: easter_spring, name: "Easter / Spring", group: "Holidays", icon: "mdi:flower", effect: static, colors: [[255, 80, 150], [255, 200, 0], [0, 180, 0]], block: 4, swatch: ["rgb(255,80,150)", "rgb(255,200,0)", "rgb(0,180,0)"]}
+  - {id: halloween, name: "Halloween", group: "Holidays", icon: "mdi:halloween", effect: static, colors: [[255, 90, 0], [130, 0, 200]], block: 4, swatch: ["rgb(255,90,0)", "rgb(130,0,200)"]}
+  - {id: thanksgiving, name: "Thanksgiving", group: "Holidays", icon: "mdi:food-turkey", effect: static, colors: [[255, 90, 0], [255, 200, 0], [255, 0, 0]], block: 4, swatch: ["rgb(255,90,0)", "rgb(255,200,0)", "rgb(255,0,0)"]}
+  - {id: autumn, name: "Autumn", group: "Holidays", icon: "mdi:leaf-maple", effect: static, colors: [[255, 90, 0], [255, 200, 0], [255, 0, 0]], block: 4, swatch: ["rgb(255,90,0)", "rgb(255,200,0)", "rgb(255,0,0)"]}
+  - {id: pale_pink, name: "Pale pink", group: "Holidays", icon: "mdi:crown", effect: static, colors: [[255, 130, 180]], block: 1, swatch: ["rgb(255,130,180)"]}
+  - {id: pastel, name: "Pastel", group: "Holidays", icon: "mdi:ice-cream", effect: static, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255], [255, 230, 120]], block: 3, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)", "rgb(255,230,120)"]}
+  # Christmas effects
+  - {id: christmas_meteor, name: "Christmas meteor", group: "Christmas effects", icon: "mdi:meteor", effect: meteor, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_flash, name: "Christmas flash", group: "Christmas effects", icon: "mdi:string-lights", effect: marquee, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_waves, name: "Christmas waves", group: "Christmas effects", icon: "mdi:waves", effect: wave, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_wipe, name: "Christmas wipe", group: "Christmas effects", icon: "mdi:format-paint", effect: wipe, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_ripple, name: "Christmas ripple", group: "Christmas effects", icon: "mdi:water-outline", effect: ripple, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_glitter, name: "Christmas glitter", group: "Christmas effects", icon: "mdi:creation-outline", effect: glitter, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_scanner, name: "Christmas scanner", group: "Christmas effects", icon: "mdi:arrow-left-right", effect: scanner, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: candy_cane_twinkle, name: "Candy cane twinkle", group: "Christmas effects", icon: "mdi:shimmer", effect: twinkle, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: candy_cane_meteor, name: "Candy cane meteor", group: "Christmas effects", icon: "mdi:meteor", effect: meteor, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: candy_cane_glitter, name: "Candy cane glitter", group: "Christmas effects", icon: "mdi:creation-outline", effect: glitter, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: candy_cane_flash, name: "Candy cane flash", group: "Christmas effects", icon: "mdi:string-lights", effect: marquee, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: candy_cane_waves, name: "Candy cane waves", group: "Christmas effects", icon: "mdi:waves", effect: wave, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: candy_cane_wipe, name: "Candy cane wipe", group: "Christmas effects", icon: "mdi:format-paint", effect: wipe, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  # Sports
+  - {id: cowboys, name: "Cowboys", group: "Sports", icon: "mdi:star", effect: static, colors: [[0, 50, 255], "white"], block: 3, swatch: ["rgb(0,50,255)", "#fff4e6"]}
+  - {id: longhorns, name: "Longhorns", group: "Sports", icon: "mdi:football", effect: static, colors: [[255, 60, 0], "white"], block: 3, swatch: ["rgb(255,60,0)", "#fff4e6"]}
+  - {id: rangers, name: "Rangers", group: "Sports", icon: "mdi:baseball", effect: static, colors: [[0, 50, 255], [255, 0, 20], "white"], block: 3, swatch: ["rgb(0,50,255)", "rgb(255,0,20)", "#fff4e6"]}
+  # Chases & fades
+  - {id: christmas_chase, name: "Christmas chase", group: "Chases & fades", icon: "mdi:pine-tree", effect: chase, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: christmas_fade, name: "Christmas fade", group: "Chases & fades", icon: "mdi:pine-tree-variant", effect: fade, colors: [[255, 0, 0], [0, 160, 0]], speed: 1, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: candy_cane_chase, name: "Candy cane chase", group: "Chases & fades", icon: "mdi:candycane", effect: chase, colors: [[255, 0, 0], "white"], block: 2, swatch: ["rgb(255,0,0)", "#fff4e6"]}
+  - {id: rainbow_fade, name: "Rainbow fade", group: "Chases & fades", icon: "mdi:looks", effect: fade, colors: [[255, 0, 0], [255, 120, 0], [255, 220, 0], [0, 200, 0], [0, 60, 255], [150, 0, 220]], speed: 1, swatch: ["rgb(255,0,0)", "rgb(255,120,0)", "rgb(255,220,0)", "rgb(0,200,0)", "rgb(0,60,255)", "rgb(150,0,220)"]}
+  - {id: pink_chase, name: "Pink & white chase", group: "Chases & fades", icon: "mdi:crown", effect: chase, colors: [[255, 130, 180], "white"], block: 3, swatch: ["rgb(255,130,180)", "#fff4e6"]}
+  - {id: rainbow_chase, name: "Rainbow chase", group: "Chases & fades", icon: "mdi:looks", effect: chase, colors: [[255, 0, 0], [255, 90, 0], [255, 200, 0], [0, 200, 0], [0, 60, 255], [140, 0, 255]], block: 2, swatch: ["rgb(255,0,0)", "rgb(255,90,0)", "rgb(255,200,0)", "rgb(0,200,0)", "rgb(0,60,255)", "rgb(140,0,255)"]}
+  - {id: light_show, name: "Light show", group: "Chases & fades", icon: "mdi:party-popper", effect: show, colors: [[255, 0, 0], [255, 90, 0], [255, 200, 0], [0, 200, 0], [0, 60, 255], [140, 0, 255]], block: 3, swatch: ["rgb(255,0,0)", "rgb(255,90,0)", "rgb(255,200,0)", "rgb(0,200,0)", "rgb(0,60,255)", "rgb(140,0,255)"]}
+  - {id: christmas_light_show, name: "Christmas light show", group: "Chases & fades", icon: "mdi:pine-tree-variant-outline", effect: show, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
+  - {id: dazzle, name: "Dazzle", group: "Chases & fades", icon: "mdi:shimmer", effect: fade, colors: [[255, 0, 0], [255, 90, 0], [255, 200, 0], [0, 200, 0], [0, 200, 200], [0, 60, 255], [140, 0, 255], [255, 0, 150]], speed: 5, swatch: ["rgb(255,0,0)", "rgb(255,90,0)", "rgb(255,200,0)", "rgb(0,200,0)", "rgb(0,200,200)", "rgb(0,60,255)", "rgb(140,0,255)", "rgb(255,0,150)"]}
+  - {id: pastel_fade, name: "Pastel fade", group: "Chases & fades", icon: "mdi:blur", effect: fade, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255], [255, 230, 120]], speed: 1, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)", "rgb(255,230,120)"]}
+  - {id: pastel_chase, name: "Pastel chase", group: "Chases & fades", icon: "mdi:ice-pop", effect: chase, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255], [255, 230, 120]], block: 3, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)", "rgb(255,230,120)"]}

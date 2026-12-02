@@ -1,0 +1,12 @@
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "B"]
+# E741: short names (l, h, s, v, k) are the usual names for colors and looks here.
+# B905: zip() over equal-length frames; strict= adds nothing.
+ignore = ["E741", "B905"]
+
+[lint.per-file-ignores]
+# The web page (HTML, CSS and JS) is embedded as one string.
+"eave_fx.py" = ["E501"]

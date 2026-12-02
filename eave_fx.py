@@ -1,0 +1,1384 @@
+#!/usr/bin/env python3
+"""eave-fx: a self-hosted effects engine for LIFX multizone lights.
+
+Streams whole-strip frames to a LIFX multizone light (Permanent Outdoor, Z strips, Beam,
+neon) over the LAN protocol, 12 times a second, so effects run smoothly and locally, with no
+phone app and no cloud: twinkle, meteor, flame, candles, chase, glitter chase, fade, rainbow,
+breathe, light show, wipe, scanner, ripple, marquee flash, waves and static patterns.
+Zones you mark as always-dark stay dark (for gaps, or windows you don't want lit).
+
+Looks (an effect + colors + speed) live in looks.yaml, with a holiday calendar. You pick
+them from Home Assistant (MQTT discovery: a "Look" select, brightness, status), from the
+built-in web page, or from any dashboard that reads dashboard.json.
+
+MQTT (base topic FX_TOPIC, default eaves/fx):
+  set          JSON command: {"effect": "twinkle", "colors": [[255,150,190], "white", 2700],
+               "brightness": 60, "speed": 1.0, "block": 3, "dark": [22, 30]} or {"effect": "stop"}
+  overlay      hold some zones at one color for a while, on top of the effect:
+               {"zones": [0, 1, 2], "color": "white", "brightness": 100, "seconds": 300}, {"clear": true}
+  look/set     a look name or id (the Look select in Home Assistant)
+  brightness/set   1-100 (direct mode)
+  state        retained JSON of the running command (effect "off" when idle)
+  look         retained name of the running look
+  holiday      retained {"holiday": ..., "look": ...}: tonight's look from the calendar
+  status       retained "online" / "offline" (last will)
+  request      FX_LOOK_MODE=homeassistant only: published instead of starting a look, so a
+               Home Assistant automation can run it (see homeassistant/README.md)
+
+HTTP (FX_HTTP_PORT, default 8787):
+  GET  /                    web page: live view of the strip and every look, by group
+  GET  /dashboard.json      status widget: current look, frame rate, strip power, recent looks
+  GET  /frame.json, /looks.json   what the page polls
+  POST /looks/<id>, /actions/<id>  start a look (only from FX_HTTP_ACTION_HOSTS, if set)
+  GET  /healthz
+
+Colors: [r,g,b] (0-255), "white" (soft mixed white that sits well next to colors), or a
+kelvin number (true white when every zone is white).
+
+Quick test without MQTT:
+  python eave_fx.py --host 192.168.1.50 --query
+  python eave_fx.py --host 192.168.1.50 --test twinkle --seconds 20 --colors '[2700]'
+"""
+import argparse
+import asyncio
+import collections
+import colorsys
+import json
+import logging
+import math
+import os
+import random
+import re
+import socket
+import struct
+import threading
+import time
+
+log = logging.getLogger("eave_fx")
+
+# ----------------------------------------------------------------------------- LIFX LAN
+
+LIFX_PORT = 56700
+MAX_ZONES_PER_PACKET = 82
+SOURCE = random.randint(2, 0xFFFFFFFF)
+
+GET_EXTENDED_COLOR_ZONES = 511
+STATE_EXTENDED_COLOR_ZONES = 512
+SET_EXTENDED_COLOR_ZONES = 510
+SET_MULTIZONE_EFFECT = 508
+
+
+def lifx_packet(ptype, payload=b"", seq=0, res_required=False):
+    """LIFX LAN header (36 bytes) + payload. Tagged with an all-zero target so the light
+    accepts it on unicast without knowing its MAC."""
+    size = 36 + len(payload)
+    flags = 1024 | (1 << 12) | (1 << 13)  # protocol 1024, addressable, tagged
+    frame = struct.pack("<HHI", size, flags, SOURCE)
+    addr = b"\x00" * 8 + b"\x00" * 6 + struct.pack("<BB", 1 if res_required else 0, seq & 0xFF)
+    proto = struct.pack("<QHH", 0, ptype, 0)
+    return frame + addr + proto + payload
+
+
+def set_extended_color_zones(index, colors, duration_ms, apply):
+    """colors: list of (h, s, b, k) as 0..65535 ints (k in kelvin). apply: 0 no, 1 yes."""
+    body = b"".join(struct.pack("<HHHH", *c) for c in colors)
+    body += b"\x00" * (8 * (MAX_ZONES_PER_PACKET - len(colors)))
+    return lifx_packet(SET_EXTENDED_COLOR_ZONES,
+                       struct.pack("<IBHB", int(duration_ms), apply, index, len(colors)) + body)
+
+
+SET_LIGHT_POWER = 117
+
+
+def set_light_power(on, duration_ms=1000):
+    """SetLightPower: switch the whole light on or off (fades over duration_ms)."""
+    return lifx_packet(SET_LIGHT_POWER, struct.pack("<HI", 65535 if on else 0, int(duration_ms)))
+
+
+def stop_firmware_effect():
+    """SetMultiZoneEffect type OFF: ends a firmware Move started from Home Assistant."""
+    return lifx_packet(SET_MULTIZONE_EFFECT, struct.pack("<IBHIQII", 0, 0, 0, 0, 0, 0, 0) + b"\x00" * 32)
+
+
+GET_POWER = 20
+STATE_POWER = 22
+
+
+def lifx_query(host, ptype, reply_type, timeout=2.0):
+    """Send one Get* packet and return the payload of the matching State* reply (or None)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(lifx_packet(ptype, res_required=True), (host, LIFX_PORT))
+        end = time.time() + timeout
+        while time.time() < end:
+            data, _ = s.recvfrom(2048)
+            if len(data) >= 36 and struct.unpack_from("<H", data, 32)[0] == reply_type:
+                return data[36:]
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None
+
+
+def query_zone_count(host, timeout=2.0):
+    data = lifx_query(host, GET_EXTENDED_COLOR_ZONES, STATE_EXTENDED_COLOR_ZONES, timeout)
+    return struct.unpack_from("<H", data, 0)[0] if data and len(data) >= 2 else None
+
+
+def query_power(host, timeout=1.5):
+    """True (on) / False (off) / None (no answer)."""
+    data = lifx_query(host, GET_POWER, STATE_POWER, timeout)
+    return (struct.unpack_from("<H", data, 0)[0] > 0) if data and len(data) >= 2 else None
+
+
+def read_strip(host, timeout=0.6):
+    """What the strip is showing right now: list of (h, s, v, k) per zone (0..1 floats), or None.
+    The light answers GetExtendedColorZones with one StateExtendedColorZones per 82 zones."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    zones, total = {}, None
+    try:
+        s.sendto(lifx_packet(GET_EXTENDED_COLOR_ZONES, res_required=True), (host, LIFX_PORT))
+        end = time.time() + timeout
+        while time.time() < end and (total is None or len(zones) < total):
+            data, _ = s.recvfrom(2048)
+            if len(data) < 41 or struct.unpack_from("<H", data, 32)[0] != STATE_EXTENDED_COLOR_ZONES:
+                continue
+            total, index, count = struct.unpack_from("<HHB", data, 36)
+            for i in range(count):
+                h, sat, b, k = struct.unpack_from("<HHHH", data, 41 + 8 * i)
+                zones[index + i] = (h / 65535, sat / 65535, b / 65535, k or 3500)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    if not total or len(zones) < total:
+        return None
+    return [zones[i] for i in range(total)]
+
+
+def kelvin_rgb(k):
+    """Approximate color of a kelvin white (for previews)."""
+    t = max(1000, min(40000, k)) / 100
+    r = 255 if t <= 66 else 329.7 * (t - 60) ** -0.1332
+    g = 99.47 * math.log(t) - 161.12 if t <= 66 else 288.12 * (t - 60) ** -0.0755
+    b = 255 if t >= 66 else (0 if t <= 19 else 138.52 * math.log(t - 10) - 305.04)
+    return [max(0, min(255, int(x))) for x in (r, g, b)]
+
+
+def hsvk_hex(h, s, v, k):
+    """(h, s, v, k) -> '#rrggbb' as the eye roughly sees it (for previews)."""
+    if s < 0.02:
+        rgb = kelvin_rgb(k)
+    else:
+        r, g, b = colorsys.hsv_to_rgb(h % 1.0, s, 1.0)
+        w = kelvin_rgb(k) if s < 0.5 else [255, 255, 255]
+        rgb = [int((x * 255) * s + wv * (1 - s)) for x, wv in zip((r, g, b), w)]
+    vv = max(0.0, min(1.0, v)) ** 0.6  # LEDs look brighter than their level
+    return "#%02x%02x%02x" % tuple(int(c * vv) for c in rgb)
+
+
+# ----------------------------------------------------------------------------- looks
+
+# Built-in looks. In direct mode "normal" is a plain warm white (FX_WHITE_K) and "off" switches
+# the light off; in homeassistant mode they ask Home Assistant (request) instead.
+BUILTIN_LOOKS = [
+    {"id": "normal", "name": "Normal (white)", "group": "White", "icon": "mdi:home-lightbulb",
+     "swatch": ["#fff4e6"], "request": {"script": "eave_restore"}},
+    {"id": "off", "name": "Lights off", "group": "White", "icon": "mdi:lightbulb-off",
+     "swatch": ["#333333"], "request": {"script": "off"}, "confirm": "Turn the eave lights off?", "style": "danger"},
+]
+
+
+def _special_day(year, word):
+    import datetime
+    if word == "easter":  # Anonymous Gregorian algorithm
+        a, b, c = year % 19, year // 100, year % 100
+        d, e = b // 4, b % 4
+        g = (8 * b + 13) // 25
+        h = (19 * a + b - d - g + 15) % 30
+        i, k = c // 4, c % 4
+        l = (32 + 2 * e + 2 * i - h - k) % 7
+        m = (a + 11 * h + 19 * l) // 433
+        month = (h + l - 7 * m + 90) // 25
+        return datetime.date(year, month, (h + l - 7 * m + 33 * month + 19) % 32)
+    if word == "thanksgiving":  # 4th Thursday of November
+        first = datetime.date(year, 11, 1)
+        return first + datetime.timedelta(days=(3 - first.weekday()) % 7 + 21)
+    raise ValueError(word)
+
+
+def _cal_date(year, spec):
+    import datetime
+    spec = str(spec).strip().lower()
+    m = re.fullmatch(r"(easter|thanksgiving)\s*([+-]\s*\d+)?", spec)
+    if m:
+        return _special_day(year, m.group(1)) + datetime.timedelta(days=int((m.group(2) or "0").replace(" ", "")))
+    mm, dd = (int(x) for x in spec.split("-"))
+    return datetime.date(year, mm, dd)
+
+
+class Looks:
+    """looks.yaml: the looks, the dashboard favorites and the holiday calendar."""
+
+    def __init__(self, path=None):
+        self.path, self.looks, self.favorites, self.calendar, self.error = path, [], [], [], None
+        if path:
+            try:
+                import yaml
+                with open(path, encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+                self.looks = [dict(l) for l in data.get("looks") or [] if l.get("id") and l.get("name") and l.get("effect")]
+                self.favorites = [str(x) for x in data.get("favorites") or []]
+                self.calendar = list(data.get("calendar") or [])
+            except Exception as exc:  # keep running without looks
+                self.error = f"{type(exc).__name__}: {exc}"
+                log.error("looks: %s", self.error)
+        self.all = BUILTIN_LOOKS + self.looks
+        self.by_id = {l["id"]: l for l in self.all}
+        self.by_name = {l["name"].lower(): l for l in self.all}
+        log.info("looks: %d from %s", len(self.looks), path)
+
+    def find(self, key):
+        key = str(key or "").strip()
+        return self.by_id.get(key) or self.by_name.get(key.lower())
+
+    @staticmethod
+    def request(look):
+        """What to ask Home Assistant for, to start this look."""
+        if "request" in look:
+            return look["request"]
+        v = {k: look[k] for k in ("effect", "colors", "block", "speed", "brightness") if k in look}
+        v["name"] = look["name"]
+        return {"script": "eave_fx", "variables": v}
+
+    def tonight(self, day=None):
+        """(calendar entry name, look) for the given date (default today), or (None, None)."""
+        import datetime
+        day = day or datetime.date.today()
+        for entry in self.calendar:
+            try:
+                a, b = _cal_date(day.year, entry["from"]), _cal_date(day.year, entry["to"])
+                hit = a <= day <= b if a <= b else (day >= a or day <= b)  # ranges can wrap the new year
+            except Exception as exc:
+                log.warning("calendar entry %r: %s", entry.get("name"), exc)
+                continue
+            if hit:
+                ids = [x for x in entry.get("looks") or [] if self.find(x)]
+                if ids:
+                    return entry.get("name"), self.find(ids[day.toordinal() % len(ids)])  # take turns, night by night
+        return None, None
+
+
+# ----------------------------------------------------------------------------- colors
+
+def parse_color(c):
+    """-> (h 0..1, s 0..1, kelvin). Brightness comes from the effect."""
+    if isinstance(c, str):  # "white": soft mixed white, same as the HA looks
+        return (120 / 360, 0.10, 3500)
+    if isinstance(c, (int, float)):  # kelvin: true white
+        return (0.0, 0.0, max(1500, min(9000, int(c))))
+    r, g, b = (max(0, min(255, int(v))) / 255 for v in c[:3])
+    h, s, _v = colorsys.rgb_to_hsv(r, g, b)
+    return (h, s, 3500)
+
+
+def mix(a, b, f):
+    """Blend two (h, s, k) colors; hue takes the short way round."""
+    dh = ((b[0] - a[0] + 0.5) % 1.0) - 0.5
+    if a[1] < 0.02:
+        h = b[0]
+    elif b[1] < 0.02:
+        h = a[0]
+    else:
+        h = (a[0] + dh * f) % 1.0
+    return (h, a[1] + (b[1] - a[1]) * f, int(a[2] + (b[2] - a[2]) * f))
+
+
+def to_hsbk(h, s, v, k):
+    return (int((h % 1.0) * 65535), int(max(0, min(1, s)) * 65535),
+            int(max(0, min(1, v)) * 65535), int(k))
+
+
+# ----------------------------------------------------------------------------- effects
+# Each effect is a class with frame(t, dt) -> list of (h, s, v, k) per zone (v 0..1).
+
+class Effect:
+    def __init__(self, n, cmd):
+        self.n = n
+        self.cmd = cmd
+        cols = cmd.get("colors") or [[255, 180, 120]]
+        self.pal = [parse_color(c) for c in cols]
+        self.bri = max(0.0, min(1.0, float(cmd.get("brightness", 80)) / 100))
+        self.speed = float(cmd.get("speed", 1.0))
+        self.block = max(1, int(cmd.get("block", 3)))
+
+    def pattern(self, i, offset=0.0):
+        return self.pal[int(math.floor((i + offset) / self.block)) % len(self.pal)]
+
+
+class Static(Effect):
+    def frame(self, t, dt):
+        return [(*self.pattern(i)[:2], self.bri, self.pattern(i)[2]) for i in range(self.n)]
+
+
+class Chase(Effect):
+    """Pattern scrolls smoothly. speed = zones per second (negative reverses)."""
+    def frame(self, t, dt):
+        off = t * self.speed * 4  # speed 1.0 = 4 zones/s
+        out = []
+        for i in range(self.n):
+            x = (i + off) / self.block
+            f = x - math.floor(x)
+            a = self.pal[int(math.floor(x)) % len(self.pal)]
+            b = self.pal[(int(math.floor(x)) + 1) % len(self.pal)]
+            c = mix(a, b, max(0.0, (f - 0.8) / 0.2))  # crisp blocks, soft edge
+            out.append((c[0], c[1], self.bri, c[2]))
+        return out
+
+
+class Fade(Effect):
+    """Whole strip drifts through the palette. speed 1.0 = 4 s per color."""
+    def frame(self, t, dt):
+        per = 4.0 / max(0.05, self.speed)
+        x = t / per
+        a = self.pal[int(x) % len(self.pal)]
+        b = self.pal[(int(x) + 1) % len(self.pal)]
+        f = x - int(x)
+        f = f * f * (3 - 2 * f)
+        c = mix(a, b, f)
+        return [(c[0], c[1], self.bri, c[2])] * self.n
+
+
+class Twinkle(Effect):
+    """Base pattern with random lights flashing bright and fading out.
+    speed 1.0 = about 10 new sparkles per second across the strip."""
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        self.level = [0.0] * n
+        self.base = min(self.bri, 0.6) * 0.55
+        self.peak = max(self.bri, 0.85)
+
+    def frame(self, t, dt):
+        decay = math.exp(-dt / 0.45)
+        self.level = [l * decay for l in self.level]
+        for _ in range(int(self.speed * 10 * dt + random.random())):
+            self.level[random.randrange(self.n)] = 1.0
+        out = []
+        for i in range(self.n):
+            h, s, k = self.pattern(i)
+            l = self.level[i]
+            out.append((h, s * (1 - 0.6 * l), self.base + (self.peak - self.base) * l, k))
+        return out
+
+
+class Meteor(Effect):
+    """Bright heads with fading tails shooting along the strip, colors from the palette.
+    speed 1.0 = 20 zones per second."""
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        self.trail = [(0.0, 0.0, 0.0, 3500)] * n
+        self.meteors = []
+        self.next = 0.0
+
+    def frame(self, t, dt):
+        fade = math.exp(-dt / 0.35)
+        trail = [(h, s, v * fade * (0.7 + 0.3 * random.random()), k) for h, s, v, k in self.trail]
+        if t >= self.next:
+            c = random.choice(self.pal)
+            self.meteors.append([-3.0, c])
+            self.next = t + random.uniform(0.8, 2.2) / max(0.2, self.speed)
+        v_zps = 20 * self.speed
+        for m in self.meteors:
+            start = m[0]
+            m[0] += v_zps * dt
+            for z in range(int(max(0, start)), int(min(self.n, m[0] + 1))):
+                trail[z] = (m[1][0], m[1][1], self.bri, m[1][2])
+        self.meteors = [m for m in self.meteors if m[0] < self.n + 3]
+        self.trail = trail
+        return [(h, s * (0.8 if v > self.bri * 0.9 else 1.0), v, k) for h, s, v, k in trail]
+
+
+class Flame(Effect):
+    """Fire along the eaves: reds/oranges/yellows with flickering heat."""
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        self.heat = [random.random() for _ in range(n)]
+        self.target = list(self.heat)
+
+    def frame(self, t, dt):
+        k = 1 - math.exp(-dt / (0.18 / max(0.2, self.speed)))
+        out = []
+        for i in range(self.n):
+            if random.random() < 3.0 * dt * self.speed:
+                self.target[i] = random.random() ** 1.5
+            self.heat[i] += (self.target[i] - self.heat[i]) * k
+            x = self.heat[i]
+            hue = 0.005 + 0.10 * x  # deep red -> yellow
+            out.append((hue, 1.0 - 0.25 * x, self.bri * (0.25 + 0.75 * x), 3500))
+        return out
+
+
+class Flicker(Effect):
+    """Candle-like warm light: steady glow with random soft dips. Uses the first color
+    (default 2200 K)."""
+    def __init__(self, n, cmd):
+        if not cmd.get("colors"):
+            cmd = dict(cmd, colors=[2200])
+        super().__init__(n, cmd)
+        self.v = [1.0] * n
+        self.target = [1.0] * n
+
+    def frame(self, t, dt):
+        k = 1 - math.exp(-dt / 0.12)
+        out = []
+        for i in range(self.n):
+            if random.random() < 2.5 * dt * self.speed:
+                self.target[i] = random.uniform(0.45, 1.0) if random.random() < 0.6 else 1.0
+            self.v[i] += (self.target[i] - self.v[i]) * k
+            h, s, kel = self.pattern(i)
+            out.append((h, s, self.bri * self.v[i], kel))
+        return out
+
+
+class Rainbow(Effect):
+    """Rainbow flowing along the strip. speed 1.0 = one full cycle every 10 s."""
+    def frame(self, t, dt):
+        spread = 1.0 / max(1.0, float(self.cmd.get("spread", 60)))
+        return [((t * self.speed / 10 + i * spread) % 1.0, 1.0, self.bri, 3500) for i in range(self.n)]
+
+
+class Breathe(Effect):
+    """Pattern slowly brightening and dimming. speed 1.0 = 6 s per breath."""
+    def frame(self, t, dt):
+        f = 0.5 - 0.5 * math.cos(2 * math.pi * t * self.speed / 6)
+        v = self.bri * (0.15 + 0.85 * f)
+        return [(*self.pattern(i)[:2], v, self.pattern(i)[2]) for i in range(self.n)]
+
+
+class Show(Effect):
+    """Old-style light show: the pattern fades in, holds, fades out, then comes back shifted to
+    the next colors. speed 1.0 = 6 s per cycle."""
+    def frame(self, t, dt):
+        cyc = 6.0 / max(0.05, self.speed)
+        k = int(t / cyc)
+        u = (t % cyc) / cyc
+        if u < 0.25:
+            f = u / 0.25
+        elif u < 0.5:
+            f = 1.0
+        elif u < 0.75:
+            f = 1 - (u - 0.5) / 0.25
+        else:
+            f = 0.0
+        f = f * f * (3 - 2 * f)
+        out = []
+        for i in range(self.n):
+            h, s, kel = self.pal[(int(i / self.block) + k) % len(self.pal)]
+            out.append((h, s, self.bri * f, kel))
+        return out
+
+
+class Wipe(Effect):
+    """Each palette color sweeps along the strip over the last one, holds, then the next.
+    speed 1.0 = 24 zones per second, 1.5 s hold. Negative speed wipes from the far end."""
+    def frame(self, t, dt):
+        v = 24 * max(0.05, abs(self.speed))
+        cyc = (self.n + 4) / v + 1.5
+        k, u = int(t / cyc), t % cyc
+        head = u * v
+        new, old = self.pal[k % len(self.pal)], self.pal[(k - 1) % len(self.pal)]
+        out = []
+        for i in range(self.n):
+            pos = i if self.speed >= 0 else self.n - 1 - i
+            f = max(0.0, min(1.0, head - pos))  # one-zone soft edge
+            c = mix(old, new, f)
+            out.append((c[0], c[1], self.bri, c[2]))
+        return out
+
+
+class Scanner(Effect):
+    """A bright comet bouncing end to end over a dim pattern; it takes the next color each pass.
+    speed 1.0 = 30 zones per second."""
+    def frame(self, t, dt):
+        v = 30 * max(0.05, abs(self.speed))
+        span = max(1, self.n - 1)
+        x = (t * v) % (2 * span)
+        k = int(t * v / span)
+        head = x if x <= span else 2 * span - x
+        hc = self.pal[k % len(self.pal)]
+        out = []
+        for i in range(self.n):
+            d = abs(i - head)
+            glow = math.exp(-d / 2.5) if d < 14 else 0.0
+            h, s, kel = self.pattern(i)
+            c = mix((h, s, kel), hc, glow)
+            out.append((c[0], c[1], self.bri * (0.2 + 0.8 * glow), c[2]))
+        return out
+
+
+class Glitter(Chase):
+    """The chase, with white glints sparkling over it. speed 1.0 = 4 zones/s, ~8 glints/s."""
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        self.glint = [0.0] * n
+
+    def frame(self, t, dt):
+        base = super().frame(t, dt)
+        decay = math.exp(-dt / 0.25)
+        self.glint = [g * decay for g in self.glint]
+        for _ in range(int(8 * max(0.2, abs(self.speed)) * dt + random.random())):
+            self.glint[random.randrange(self.n)] = 1.0
+        out = []
+        for (h, s, v, k), g in zip(base, self.glint):
+            out.append((h, s * (1 - g), v + (max(v, 0.9) - v) * g, k))
+        return out
+
+
+class Ripple(Effect):
+    """Drops land at random spots and spread out as rings of color over a dim pattern.
+    speed 1.0 = a new drop about every 0.8 s, rings move 18 zones/s."""
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        self.drops = []  # [center, start time, color]
+        self.next = 0.0
+
+    def frame(self, t, dt):
+        sp = max(0.1, abs(self.speed))
+        if t >= self.next:
+            self.drops.append([random.uniform(0, self.n), t, random.choice(self.pal)])
+            self.next = t + random.uniform(0.4, 1.2) / sp
+        self.drops = [d for d in self.drops if t - d[1] < 2.5 / sp]
+        out = []
+        for i in range(self.n):
+            h, s, kel = self.pattern(i)
+            col, lvl = (h, s, kel), 0.15
+            for c0, t0, dc in self.drops:
+                age = (t - t0) * sp
+                r = age * 18
+                ring = math.exp(-((abs(i - c0) - r) ** 2) / 4.0) * max(0.0, 1 - age / 2.5)
+                if ring > 0.02:
+                    col = mix(col, dc, min(1.0, ring * 1.5))
+                    lvl = max(lvl, ring)
+            out.append((col[0], col[1], self.bri * lvl, col[2]))
+        return out
+
+
+class Marquee(Effect):
+    """Classic flashing Christmas lights: alternate blocks blink on and off in turn, with a
+    quick soft edge. speed 1.0 = 2 flashes per second."""
+    def frame(self, t, dt):
+        rate = 2 * max(0.05, abs(self.speed))
+        ph = t * rate
+        k, u = int(ph), ph - int(ph)
+        f = min(1.0, u / 0.12)  # fast fade in
+        out = []
+        for i in range(self.n):
+            g = int(i / self.block)
+            on = (g + k) % 2 == 0
+            was = (g + k - 1) % 2 == 0
+            lvl = (f if on else 1 - f) if on != was else (1.0 if on else 0.0)
+            h, s, kel = self.pattern(i)
+            out.append((h, s, self.bri * (0.06 + 0.94 * lvl), kel))
+        return out
+
+
+class Wave(Effect):
+    """Brightness rolls along the strip in waves over the pattern (the "in waves" mode of
+    old light controllers). speed 1.0 = 10 zones/s, waves 24 zones apart."""
+    def frame(self, t, dt):
+        out = []
+        for i in range(self.n):
+            w = 0.5 + 0.5 * math.sin(2 * math.pi * (i - t * 10 * self.speed) / 24)
+            h, s, kel = self.pattern(i)
+            out.append((h, s, self.bri * (0.08 + 0.92 * w * w), kel))
+        return out
+
+
+EFFECTS = {"static": Static, "pattern": Static, "chase": Chase, "fade": Fade, "twinkle": Twinkle,
+           "meteor": Meteor, "flame": Flame, "flicker": Flicker, "rainbow": Rainbow, "breathe": Breathe,
+           "show": Show, "wipe": Wipe, "scanner": Scanner, "glitter": Glitter, "ripple": Ripple,
+           "marquee": Marquee, "wave": Wave}
+
+
+# ----------------------------------------------------------------------------- engine
+
+class Engine:
+    def __init__(self, host, zones=None, fps=12.0, default_dark=(), crossfade=1.0):
+        self.host = host
+        self.fps = fps
+        # Crossfade: a new look blends in from what the strip showed, over this many seconds.
+        self.crossfade = max(0.0, float(crossfade))
+        self.from_frame = None   # frame to blend from while a new look fades in
+        self.last_frame = None   # last frame sent (for the next crossfade and the web preview)
+        # Always-dark zones used when a command carries no "dark" list (HA normally sends it).
+        self.default_dark = [int(z) for z in default_dark]
+        self.zones = zones or query_zone_count(host) or 120
+        self.cmd = None
+        self.effect = None
+        self.dark = set()
+        self.t0 = 0.0
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.lock = threading.Lock()
+        self.on_state = lambda cmd: None
+        # Timed overlay: some zones held at one color on top of whatever is running
+        # (e.g. a white path light on the driveway run when someone arrives home).
+        self.overlay = None  # (set of zones, (h, s, v, k), monotonic expiry)
+        # For the status widget.
+        self.started = time.time()
+        self.since = None          # wall time the current effect started
+        self.frames = 0            # frames sent since start
+        self.errors = 0
+        self.last_error = None
+        self.history = collections.deque(maxlen=6)  # (wall time, label)
+        self.mqtt_ok = False
+        self.request = None  # set by start_mqtt: publishes to <topic>/request (homeassistant mode)
+        self.mode = "direct"      # or "homeassistant": looks are started by Home Assistant
+        self.brightness = 80      # direct mode: brightness for looks that don't set their own
+        self.white_k = 2700       # direct mode: the "Normal (white)" look
+        self.on_brightness = lambda v: None
+        self.fps_now = None  # None until a full 2 s window of the current look has been measured
+        self._rate_t, self._rate_f = time.monotonic(), 0
+        log.info("LIFX %s: %d zones, %.0f fps", host, self.zones, fps)
+
+    @staticmethod
+    def label(cmd):
+        if not cmd:
+            return "Idle"
+        name = str(cmd.get("name") or "").strip()
+        eff = str(cmd.get("effect", "")).lower()
+        return name or (eff[:1].upper() + eff[1:])
+
+    def handle_overlay(self, cmd):
+        """{"zones": [0, 1, ...], "color": "white" | kelvin | [r,g,b], "brightness": 100, "seconds": 300}
+        or {"clear": true}. Dark zones are never lit. Safe to call from any thread."""
+        with self.lock:
+            secs = float(cmd.get("seconds", 0) or 0)
+            if cmd.get("clear") or secs <= 0:
+                self.overlay = None
+                log.info("overlay cleared")
+                return
+            zones = {int(z) for z in cmd.get("zones", []) if 0 <= int(z) < self.zones} - self.dark
+            h, s, k = parse_color(cmd.get("color", "white"))
+            v = max(0.0, min(1.0, float(cmd.get("brightness", 100)) / 100))
+            self.overlay = (zones, (h, s, v, k), time.monotonic() + secs)
+            log.info("overlay %d zones for %.0f s", len(zones), secs)
+
+    def _overlay_now(self):
+        ov = self.overlay
+        if ov and time.monotonic() >= ov[2]:
+            self.overlay = ov = None
+        return ov
+
+    def start_look(self, look):
+        """Direct mode: start a look from looks.yaml right here."""
+        lid = look.get("id")
+        if lid == "off":
+            self.handle({"effect": "stop"})
+            self.sock.sendto(set_light_power(False), (self.host, LIFX_PORT))
+            return
+        if lid == "normal":
+            cmd = {"effect": "static", "colors": [self.white_k], "block": 1}
+        else:
+            cmd = {k: look[k] for k in ("effect", "colors", "block", "speed") if k in look}
+        cmd["brightness"] = look.get("brightness", self.brightness)
+        cmd["name"] = look["name"]
+        self.sock.sendto(set_light_power(True, 0), (self.host, LIFX_PORT))
+        self.handle(cmd)
+
+    def set_brightness(self, value):
+        """Direct mode: brightness 1-100 for the running look (restarts it, crossfading) and the
+        looks after it."""
+        self.brightness = max(1, min(100, int(float(value))))
+        self.on_brightness(self.brightness)
+        cmd = self.cmd
+        if cmd:
+            self.handle({**cmd, "brightness": self.brightness})
+
+    def handle(self, cmd):
+        """Start / stop an effect. Safe to call from any thread."""
+        name = str(cmd.get("effect", "stop")).lower()
+        # Starting from idle (a white look or off): read what the strip shows, to fade from it.
+        idle_view = None
+        if name not in ("stop", "off", "none", "") and self.effect is None and self.crossfade > 0:
+            idle_view = read_strip(self.host)
+        with self.lock:
+            if name in ("stop", "off", "none", ""):
+                if self.effect:
+                    log.info("stop")
+                    self.history.appendleft((time.time(), "Stopped"))
+                self.effect, self.cmd, self.since = None, None, None
+                self.from_frame = self.last_frame = None
+                self.fps_now, self._rate_t, self._rate_f = None, time.monotonic(), self.frames
+                self.on_state({"effect": "off"})
+                return
+            cls = EFFECTS.get(name)
+            if not cls:
+                log.warning("unknown effect %r", name)
+                return
+            n = int(cmd.get("zones") or self.zones)
+            dark = cmd.get("dark")
+            if dark is None:
+                dark = self.default_dark
+            self.dark = {int(z) for z in dark if 0 <= int(z) < n}
+            src = self.last_frame if self.effect is not None else idle_view
+            self.from_frame = list(src) if self.crossfade > 0 and src and len(src) >= n else None
+            self.effect = cls(n, cmd)
+            self.cmd = cmd
+            self.t0 = time.monotonic()
+            self.last = self.t0
+            self.since = time.time()
+            self.history.appendleft((self.since, self.label(cmd)))
+            # Start a fresh frame-rate window, so the idle time before this look doesn't count.
+            self.fps_now, self._rate_t, self._rate_f = None, time.monotonic(), self.frames
+            self.sock.sendto(stop_firmware_effect(), (self.host, LIFX_PORT))
+            log.info("start %s: %s", name, json.dumps({k: v for k, v in cmd.items() if k != "dark"}))
+            self.on_state(cmd)
+
+    def render_once(self):
+        dur = 1000 / self.fps
+        with self.lock:
+            ov = self._overlay_now()
+            if not self.effect:
+                if ov:  # nothing streaming: just keep the overlay zones lit (one packet per run)
+                    zs = sorted(ov[0])
+                    runs, start = [], None
+                    for i, z in enumerate(zs):
+                        if start is None:
+                            start = z
+                        if i == len(zs) - 1 or zs[i + 1] != z + 1:
+                            runs.append((start, z))
+                            start = None
+                    for a, b in runs:
+                        for s0 in range(a, b + 1, MAX_ZONES_PER_PACKET):
+                            cnt = min(MAX_ZONES_PER_PACKET, b + 1 - s0)
+                            self.sock.sendto(set_extended_color_zones(s0, [to_hsbk(*ov[1])] * cnt, 400, 1),
+                                             (self.host, LIFX_PORT))
+                return
+            now = time.monotonic()
+            dt = min(0.5, now - self.last)
+            self.last = now
+            frame = self.effect.frame(now - self.t0, dt)
+            dark = self.dark
+        src = self.from_frame
+        if src is not None:
+            f = (now - self.t0) / self.crossfade if self.crossfade else 1.0
+            if f >= 1.0:
+                self.from_frame = None
+            else:
+                f = f * f * (3 - 2 * f)
+                out = []
+                for a, b in zip(src, frame):
+                    c = mix((a[0], a[1], a[3]), (b[0], b[1], b[3]), f)
+                    out.append((c[0], c[1], a[2] + (b[2] - a[2]) * f, c[2]))
+                frame = out
+        if ov:
+            for z in ov[0]:
+                if z < len(frame):
+                    frame[z] = ov[1]
+        self.last_frame = [(0.0, 0.0, 0.0, 3500) if i in dark else z for i, z in enumerate(frame)]
+        hsbk = [to_hsbk(0, 0, 0, 3500) if i in dark else to_hsbk(*z) for i, z in enumerate(frame)]
+        chunks = range(0, len(hsbk), MAX_ZONES_PER_PACKET)
+        for n, start in enumerate(chunks):
+            apply = 1 if n == len(chunks) - 1 else 0
+            self.sock.sendto(set_extended_color_zones(start, hsbk[start:start + MAX_ZONES_PER_PACKET], dur, apply),
+                             (self.host, LIFX_PORT))
+        self.frames += 1
+
+    async def run(self):
+        period = 1 / self.fps
+        nxt = time.monotonic()
+        while True:
+            try:
+                self.render_once()
+            except Exception as exc:  # keep streaming whatever happens
+                self.errors += 1
+                self.last_error = (time.time(), f"{type(exc).__name__}: {exc}"[:150])
+                log.exception("frame failed")
+            now = time.monotonic()
+            if now - self._rate_t >= 2.0:  # measured frame rate, for the widget
+                if self.effect:
+                    self.fps_now = (self.frames - self._rate_f) / (now - self._rate_t)
+                self._rate_t, self._rate_f = now, self.frames
+            nxt += period
+            await asyncio.sleep(max(0.0, nxt - time.monotonic()))
+            if time.monotonic() - nxt > 1:
+                nxt = time.monotonic()
+
+
+# ----------------------------------------------------------------------------- MQTT
+
+def current_look_name(engine, looks, power=None):
+    """The Look picker's state: the running look's name, Custom, Normal (white) or Lights off."""
+    cmd = engine.cmd
+    if cmd:
+        look = looks.find(cmd.get("name"))
+        return look["name"] if look and look["id"] != "off" else "Custom"
+    if power is None:
+        power = query_power(engine.host)
+    return "Lights off" if power is False else "Normal (white)"
+
+
+def start_look(engine, looks, look):
+    """Start a look: here (direct mode), or by asking Home Assistant (homeassistant mode).
+    Returns False if it couldn't be started."""
+    if engine.mode == "homeassistant":
+        return bool(engine.request and engine.request(looks.request(look)))
+    engine.start_look(look)
+    return True
+
+
+def start_mqtt(engine, args, looks):
+    import paho.mqtt.client as mqtt
+
+    base = args.topic.rstrip("/")
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="eave-fx-%04x" % random.randint(0, 0xFFFF))
+    if args.mqtt_user:
+        client.username_pw_set(args.mqtt_user, args.mqtt_password)
+    client.will_set(base + "/status", "offline", retain=True)
+    restore = {"pending": False}
+
+    def publish_look(power=None):
+        try:
+            client.publish(base + "/look", current_look_name(engine, looks, power), retain=True)
+        except Exception:
+            log.exception("publish look")
+
+    def publish_state(cmd):
+        client.publish(base + "/state", json.dumps(cmd), retain=True)
+        # Right after a stop the strip is still on (Home Assistant's white look takes over).
+        threading.Thread(target=publish_look, args=(True if not engine.cmd else None,), daemon=True).start()
+
+    engine.on_state = publish_state
+
+    def publish_holiday():
+        name, look = looks.tonight()
+        client.publish(base + "/holiday", json.dumps({"look": look["name"] if look else "None",
+                                                      "holiday": name or "None"}), retain=True)
+
+    def request(payload):
+        """homeassistant mode: ask Home Assistant to start a look (it runs it with its own scripts)."""
+        if not engine.mqtt_ok:
+            return False
+        return client.publish(base + "/request", json.dumps(payload)).rc == 0
+
+    engine.request = request
+
+    def publish_brightness(value):
+        client.publish(base + "/brightness", str(int(value)), retain=True)
+
+    engine.on_brightness = publish_brightness
+
+    def on_disconnect(c, userdata, flags, reason, props):
+        engine.mqtt_ok = False
+        log.warning("MQTT disconnected: %s", reason)
+
+    def finish_restore():
+        if restore["pending"]:  # nothing retained to resume
+            restore["pending"] = False
+            client.unsubscribe(base + "/state")
+            publish_state(engine.cmd or {"effect": "off"})
+
+    def on_connect(c, userdata, flags, reason, props):
+        if reason.is_failure:
+            engine.mqtt_ok = False
+            log.error("MQTT connect failed: %s", reason)
+            return
+        engine.mqtt_ok = True
+        log.info("MQTT connected to %s:%s", args.mqtt_host, args.mqtt_port)
+        c.subscribe(base + "/set")
+        c.subscribe(base + "/overlay")
+        c.subscribe(base + "/look/set")
+        c.subscribe(base + "/brightness/set")
+        if engine.cmd is None:
+            # Just started: pick up the look that was running before a restart or redeploy (the
+            # retained state), instead of leaving the eaves on a still frame.
+            restore["pending"] = True
+            c.subscribe(base + "/state")
+            threading.Timer(3.0, finish_restore).start()
+        else:
+            publish_state(engine.cmd)
+        c.publish(base + "/status", "online", retain=True)
+        dev = {"identifiers": ["eave_fx"], "name": "Eave effects engine", "manufacturer": "self-hosted",
+               "model": "eave_fx", **({"configuration_url": args.public_url} if args.public_url else {})}
+        avail = {"availability_topic": base + "/status"}
+        c.publish("homeassistant/binary_sensor/eave_fx/status/config", json.dumps({
+            "name": "Status", "unique_id": "eave_fx_status", "device_class": "connectivity",
+            "state_topic": base + "/status", "payload_on": "online", "payload_off": "offline",
+            "device": dev}), retain=True)
+        c.publish("homeassistant/sensor/eave_fx/effect/config", json.dumps({
+            "name": "Effect", "unique_id": "eave_fx_effect", "icon": "mdi:auto-fix",
+            "state_topic": base + "/state", "value_template": "{{ value_json.effect }}",
+            "json_attributes_topic": base + "/state", "device": dev, **avail}), retain=True)
+        options = [l["name"] for l in looks.all] + ["Custom"]
+        c.publish("homeassistant/select/eave_fx/look/config", json.dumps({
+            "name": "Look", "unique_id": "eave_fx_look", "icon": "mdi:palette",
+            "command_topic": base + "/look/set", "state_topic": base + "/look",
+            "options": options, "device": dev, **avail}), retain=True)
+        c.publish("homeassistant/sensor/eave_fx/holiday/config", json.dumps({
+            "name": "Holiday look tonight", "unique_id": "eave_fx_holiday", "icon": "mdi:calendar-star",
+            "state_topic": base + "/holiday", "value_template": "{{ value_json.look }}",
+            "json_attributes_topic": base + "/holiday", "device": dev, **avail}), retain=True)
+        if engine.mode == "direct":
+            c.publish("homeassistant/number/eave_fx/brightness/config", json.dumps({
+                "name": "Brightness", "unique_id": "eave_fx_brightness", "icon": "mdi:brightness-6",
+                "command_topic": base + "/brightness/set", "state_topic": base + "/brightness",
+                "min": 1, "max": 100, "step": 1, "unit_of_measurement": "%", "mode": "slider",
+                "device": dev, **avail}), retain=True)
+            publish_brightness(engine.brightness)
+        publish_holiday()
+
+    def on_message(c, userdata, msg):
+        try:
+            text = msg.payload.decode()
+            if msg.topic == base + "/state":
+                if restore["pending"] and msg.retain:
+                    restore["pending"] = False
+                    c.unsubscribe(base + "/state")
+                    prev = json.loads(text or "{}")
+                    if isinstance(prev, dict) and str(prev.get("effect", "off")) not in ("off", "stop", "") \
+                            and engine.cmd is None:
+                        log.info("resuming %s after restart", engine.label(prev))
+                        engine.handle(prev)
+                    else:
+                        publish_state(engine.cmd or {"effect": "off"})
+                return
+            if msg.topic.endswith("/look/set"):
+                look = looks.find(text)
+                if not look:  # "Custom" or unknown: just show the real state again
+                    publish_look()
+                    return
+                log.info("look picker: %s", look["name"])
+                start_look(engine, looks, look)
+                return
+            if msg.topic.endswith("/brightness/set"):
+                if engine.mode == "direct":
+                    engine.set_brightness(text)
+                return
+            cmd = json.loads(text or "{}")
+            if msg.topic.endswith("/overlay"):
+                engine.handle_overlay(cmd if isinstance(cmd, dict) else {"clear": True})
+                return
+            if isinstance(cmd, str):
+                cmd = {"effect": cmd}
+            engine.handle(cmd)
+        except Exception:
+            log.exception("bad message on %s: %r", msg.topic, msg.payload[:200])
+
+    def housekeeping():
+        """Keep the picker right when Home Assistant turns a still look off, and the holiday
+        sensor right after midnight."""
+        last_day = None
+        while True:
+            time.sleep(20)
+            if not engine.mqtt_ok:
+                continue
+            if engine.cmd is None:
+                publish_look()
+            today = time.strftime("%Y-%m-%d")
+            if today != last_day:
+                last_day = today
+                publish_holiday()
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    client.reconnect_delay_set(1, 30)
+    client.connect_async(args.mqtt_host, args.mqtt_port, keepalive=30)
+    client.loop_start()
+    threading.Thread(target=housekeeping, name="housekeeping", daemon=True).start()
+    return client
+
+
+# ----------------------------------------------------------------------------- status widget + web page
+
+def _ago(ts):
+    s = max(0, int(time.time() - ts))
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{s // 60} min ago"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60} min ago"
+    return f"{s // 86400} d ago"
+
+
+def _duration(s):
+    s = int(s)
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m"
+
+
+class Widget:
+    """Serves the status widget (dashboard.json) and the web page. Look buttons start looks the
+    same way the Look select does (start_look: here, or through Home Assistant)."""
+
+    def __init__(self, engine, looks, links=None, public_url=""):
+        self.public_url = public_url
+        self.e = engine
+        self.looks = looks
+        self.links = links or []
+        self._power = (0.0, None)  # (checked at, True/False/None)
+        self._view = (0.0, None)   # (read at, strip frame) while idle
+
+    def power(self):
+        """Strip power, asked at most every 20 s. While it streams 24 packets a second the strip
+        misses about half of these queries, so ask up to 4 times, and only report "no answer"
+        after two rounds in a row fail (until then keep the last known answer)."""
+        t, p = self._power
+        if time.monotonic() - t > 20:
+            got = None
+            for _ in range(4):
+                got = query_power(self.e.host, timeout=0.6)
+                if got is not None:
+                    break
+            self._misses = 0 if got is not None else getattr(self, "_misses", 0) + 1
+            if got is not None or self._misses >= 2:
+                p = got
+            self._power = (time.monotonic(), p)
+        return p
+
+    def favorites(self):
+        favs = [self.looks.find(x) for x in self.looks.favorites] or BUILTIN_LOOKS
+        return [l for l in favs if l][:8]
+
+    def dashboard(self):
+        e = self.e
+        with e.lock:
+            cmd = dict(e.cmd) if e.cmd else None
+            since, ov = e.since, e._overlay_now()
+            history = list(e.history)
+            fps = e.fps_now
+        power = self.power()
+        streaming = cmd is not None
+
+        if power is None:
+            status, summary = "error", f"The strip at {e.host} isn't answering."
+        elif not e.mqtt_ok and e.mode == "homeassistant":
+            status, summary = "error", "Not connected to Home Assistant (MQTT), so buttons won't work."
+        elif streaming and fps is not None and fps < e.fps * 0.6:
+            status = "warn"
+            summary = f"{e.label(cmd)} is running slow ({fps:.1f} of {e.fps:.0f} fps)."
+        elif streaming:
+            status = "ok"
+            summary = f"{e.label(cmd)} · {cmd.get('effect')} · {int(float(cmd.get('brightness', 80)))}%"
+        elif power:
+            status, summary = "ok", "Lights on with a still look from Home Assistant (no effect running)."
+        else:
+            status, summary = "ok", "Lights off."
+        if ov:
+            summary += f" Welcome light on {len(ov[0])} zones for {max(0, int(ov[2] - time.monotonic()))} s more."
+        if self.looks.error:
+            status, summary = "warn", f"looks.yaml didn't load ({self.looks.error[:120]}). " + summary
+
+        stats = [
+            {"label": "Look", "value": e.label(cmd) if streaming else ("Still" if power else "Off")},
+            {"label": "Strip", "value": {True: "On", False: "Off", None: "No answer"}[power],
+             "status": "error" if power is None else None},
+            {"label": "Frame rate", "value": ("starting" if fps is None else f"{fps:.1f}") if streaming else "0",
+             "unit": "" if streaming and fps is None else "fps",
+             "status": "warn" if streaming and fps is not None and fps < e.fps * 0.6 else None},
+            {"label": "Running for", "value": _duration(time.time() - since) if since else "-"},
+            {"label": "MQTT", "value": "Connected" if e.mqtt_ok else "Not connected",
+             "status": None if e.mqtt_ok or e.mode == "direct" else "error"},
+            {"label": "Engine up", "value": _duration(time.time() - e.started)},
+        ]
+        if streaming:
+            stats.insert(1, {"label": "Brightness", "value": int(float(cmd.get("brightness", 80))), "unit": "%"})
+        holiday, tonight = self.looks.tonight()
+        if tonight:
+            stats.append({"label": f"{holiday} look tonight", "value": tonight["name"]})
+        items = [{"title": label, "subtitle": _ago(ts), "status": "ok" if i == 0 and streaming else None}
+                 for i, (ts, label) in enumerate(history[:5])]
+        if e.last_error and time.time() - e.last_error[0] < 3600:
+            items.insert(0, {"title": "Frame error", "subtitle": f"{e.last_error[1]} ({_ago(e.last_error[0])})",
+                             "status": "warn"})
+        actions = [{"id": l["id"], "label": l["name"], **{k: l[k] for k in ("confirm", "style") if k in l}}
+                   for l in self.favorites()]
+        return {"status": status, "summary": summary, "stats": stats, "items": items,
+                "actions": actions,
+                "links": ([{"label": "All looks", "url": self.public_url}] if self.public_url else []) + self.links}
+
+    def start(self, look_id):
+        """-> (http status, message)"""
+        look = self.looks.find(look_id)
+        if not look:
+            return 404, f"No look {look_id!r}."
+        if not start_look(self.e, self.looks, look):
+            return 503, "Not connected to Home Assistant, so the look couldn't be started."
+        log.info("look button: %s", look["name"])
+        # Give Home Assistant a moment, so a refresh right after shows the new look.
+        before = self.e.since
+        for _ in range(30):
+            time.sleep(0.1)
+            if self.e.since != before:
+                break
+        self._power = (0.0, None)
+        return 200, f"Started {look['name']}."
+
+    def frame(self):
+        """Live preview for the web page: zone colors as hex, plus what's running."""
+        e = self.e
+        with e.lock:
+            frame = list(e.last_frame) if e.effect and e.last_frame else None
+            cmd = dict(e.cmd) if e.cmd else None
+            fps = e.fps_now
+        if frame is None:  # idle: show what Home Assistant put on the strip (read at most every 3 s)
+            t, view = self._view
+            if time.monotonic() - t > 3:
+                view = read_strip(e.host)
+                self._view = (time.monotonic(), view)
+            frame = view or []
+            if frame and self.power() is False:
+                frame = [(0.0, 0.0, 0.0, 3500)] * len(frame)
+        return {"zones": [hsvk_hex(*z) for z in frame], "dark": sorted(e.dark or e.default_dark),
+                "look": e.label(cmd) if cmd else current_look_name(e, self.looks, self.power()),
+                "effect": cmd.get("effect") if cmd else None, "fps": round(fps, 1) if fps else None}
+
+    def looks_json(self):
+        groups = []
+        for l in self.looks.all:
+            if not groups or groups[-1]["name"] != l.get("group"):
+                groups.append({"name": l.get("group") or "Looks", "looks": []})
+            groups[-1]["looks"].append({k: l[k] for k in ("id", "name", "icon", "effect", "swatch", "confirm")
+                                        if k in l})
+        holiday, tonight = self.looks.tonight()
+        return {"favorites": [l["id"] for l in self.favorites()], "groups": groups,
+                "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None}
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Eave lights</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23ffb347' d='M12 3 2 12h3v8h14v-8h3z'/></svg>">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
+<style>
+:root{--bg:#0d1015;--panel:#151a21;--card:#1a2029;--line:#262e3a;--text:#e9edf2;--muted:#8d97a6;--accent:#7aa7ff}
+@media (prefers-color-scheme: light){:root{--bg:#f3f5f8;--panel:#fff;--card:#fff;--line:#e1e5eb;--text:#1a1f26;--muted:#5f6876;--accent:#2f6fe0}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-top:18px}
+h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px}
+.now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.now b{color:var(--text);font-weight:600}
+.house{margin:14px 0;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:16px 14px 12px;position:relative}
+.house::before{content:"";position:absolute;left:14px;right:14px;top:31px;height:2px;background:#202833;border-radius:2px}
+canvas{display:block;width:100%;height:32px;position:relative}
+nav{display:flex;gap:8px;overflow-x:auto;padding-bottom:14px;scrollbar-width:none}nav::-webkit-scrollbar{display:none}
+nav button{flex:none;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;cursor:pointer}
+nav button[aria-selected=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+main{padding-top:18px;padding-bottom:40px}
+.tonight{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px;margin:0 0 14px;min-height:20px}
+.tonight .mdi{font-size:18px;color:#ffb347}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.look{position:relative;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:16px;padding:16px 10px 0;text-align:center;cursor:pointer;font:inherit;display:flex;flex-direction:column;align-items:center;gap:8px;overflow:hidden;min-height:112px;transition:border-color .15s,transform .15s}
+.look:hover{border-color:var(--accent);transform:translateY(-1px)}
+.look.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.look .mdi{font-size:30px;line-height:1;filter:drop-shadow(0 0 8px var(--glow))}
+.look .nm{font-size:14px;font-weight:500}
+.look .live{position:absolute;top:8px;right:10px;font-size:11px;color:var(--accent);font-weight:700;letter-spacing:.4px}
+.sw{display:flex;width:calc(100% + 20px);height:6px;margin-top:auto}.sw span{flex:1}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006}
+.toast.show{opacity:1}
+@media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}.top{flex-direction:column;gap:2px}}
+</style></head><body>
+<header><div class="wrap">
+  <div class="top"><h1>Eave lights</h1><div class="now" id="now">Loading…</div></div>
+  <div class="house"><canvas id="strip" aria-label="Live view of the lights"></canvas></div>
+  <nav id="tabs" role="tablist"></nav>
+</div></header>
+<main class="wrap"><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div></main>
+<div class="toast" id="toast" role="status"></div>
+<script>
+const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves"};
+let data=null,tab=null,current="";
+const $=id=>document.getElementById(id);
+function toast(t){const el=$("toast");el.textContent=t;el.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove("show"),2500)}
+function names(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
+function pick(n){tab=n;try{localStorage.setItem("fx-tab",n)}catch(e){}history.replaceState(null,"","#"+encodeURIComponent(n));tabs();grid()}
+function tabs(){
+  const ns=names();
+  if(!tab){const h=decodeURIComponent(location.hash.slice(1));let saved=null;try{saved=localStorage.getItem("fx-tab")}catch(e){}tab=ns.includes(h)?h:ns.includes(saved)?saved:"Favorites"}
+  $("tabs").replaceChildren(...ns.map(n=>{const b=document.createElement("button");b.textContent=n;b.setAttribute("role","tab");b.setAttribute("aria-selected",n===tab);b.onclick=()=>pick(n);return b}));
+}
+function mainColor(l){const sw=l.swatch||[];return sw.find(c=>!/^#?f[0-9a-f]{5}$|white/i.test(c))||sw[0]||"var(--accent)"}
+function grid(){
+  const all=data.groups.flatMap(g=>g.looks), list=tab==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):data.groups.find(g=>g.name===tab).looks;
+  $("grid").replaceChildren(...list.map(l=>{
+    const b=document.createElement("button");b.className="look"+(l.name===current?" on":"");b.setAttribute("aria-label",l.name);
+    const ic=document.createElement("i"),cls=(l.icon||"").startsWith("mdi:")?"mdi-"+l.icon.slice(4):(FALLBACK[l.effect]||"mdi-palette");
+    ic.className="mdi "+(l.id==="off"?"mdi-power":l.id==="normal"?"mdi-home-lightbulb":cls);
+    const c=l.id==="off"?"var(--muted)":mainColor(l);ic.style.color=c;ic.style.setProperty("--glow",c.startsWith("var")?"transparent":c+"66");
+    const nm=document.createElement("span");nm.className="nm";nm.textContent=l.name;
+    const sw=document.createElement("span");sw.className="sw";(l.swatch||[]).forEach(col=>{const s=document.createElement("span");s.style.background=col;sw.append(s)});
+    b.append(ic,nm,sw);if(l.name===current){const lv=document.createElement("span");lv.className="live";lv.textContent="ON";b.append(lv)}
+    b.onclick=()=>start(l);return b}));
+  const t=$("tonight");t.replaceChildren();
+  if(data.tonight){const i=document.createElement("i");i.className="mdi mdi-calendar-star";t.append(i,data.tonight.holiday+" look tonight: "+data.tonight.look)}
+}
+async function start(l){
+  if(l.confirm&&!confirm(l.confirm))return;
+  toast("Starting "+l.name+"…");
+  try{const r=await fetch("looks/"+encodeURIComponent(l.id),{method:"POST"});const j=await r.json();toast(j.message||("HTTP "+r.status))}catch(e){toast("Couldn't reach the engine")}
+}
+function draw(f){
+  const c=$("strip"),dpr=window.devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
+  const x=c.getContext("2d");x.scale(dpr,dpr);x.clearRect(0,0,w,h);const n=f.zones.length||120,step=w/n,r=Math.max(1.4,Math.min(4.5,step/2.4));
+  f.zones.forEach((col,i)=>{if(col==="#000000")return;x.shadowColor=col;x.shadowBlur=10;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()});
+}
+async function poll(){
+  try{const f=await (await fetch("frame.json",{cache:"no-store"})).json();draw(f);
+    const was=current;current=f.look;const now=$("now");now.replaceChildren();const b=document.createElement("b");b.textContent=f.look;
+    now.append(b,(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
+    if(data&&was!==current)grid()}catch(e){$("now").textContent="Engine not answering"}
+  setTimeout(poll,document.hidden?3000:250);
+}
+window.addEventListener("hashchange",()=>{const h=decodeURIComponent(location.hash.slice(1));if(data&&names().includes(h)&&h!==tab){tab=h;tabs();grid()}});
+(async()=>{data=await (await fetch("looks.json")).json();tabs();grid();poll()})();
+</script></body></html>
+"""
+
+
+def start_http(widget, port, action_hosts):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "eave_fx"
+
+        def _send(self, code, body, ctype="application/json"):
+            data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/dashboard.json":
+                self._send(200, widget.dashboard())
+            elif path == "/frame.json":
+                self._send(200, widget.frame())
+            elif path == "/looks.json":
+                self._send(200, widget.looks_json())
+            elif path in ("/", "/index.html"):
+                self._send(200, PAGE, "text/html; charset=utf-8")
+            elif path == "/healthz":
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {"message": "not found"})
+
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            prefix = next((p for p in ("/actions/", "/looks/") if path.startswith(p)), None)
+            if not prefix:
+                return self._send(404, {"message": "not found"})
+            if action_hosts and self.client_address[0] not in action_hosts:
+                log.warning("refused look button from %s", self.client_address[0])
+                return self._send(403, {"message": "Look buttons aren't allowed from this address (FX_HTTP_ACTION_HOSTS)."})
+            code, msg = widget.start(path[len(prefix):])
+            self._send(code, {"message": msg})
+
+        def log_message(self, fmt, *args):
+            log.debug("http %s " + fmt, self.client_address[0], *args)
+
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, name="http", daemon=True).start()
+    log.info("HTTP on :%d (look buttons from %s)", port, ", ".join(sorted(action_hosts)) or "anywhere")
+    return srv
+
+
+# ----------------------------------------------------------------------------- main
+
+def main():
+    env = os.environ.get
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--host", default=env("LIFX_HOST"), help="LIFX strip IP (env LIFX_HOST)")
+    p.add_argument("--zones", type=int, default=int(env("LIFX_ZONES", "0")) or None, help="zone count (default: ask the light)")
+    p.add_argument("--fps", type=float, default=float(env("FX_FPS", "12")))
+    p.add_argument("--mqtt-host", default=env("MQTT_HOST"))
+    p.add_argument("--mqtt-port", type=int, default=int(env("MQTT_PORT", "1883")))
+    p.add_argument("--mqtt-user", default=env("MQTT_USER"))
+    p.add_argument("--mqtt-password", default=env("MQTT_PASSWORD"))
+    p.add_argument("--topic", default=env("MQTT_TOPIC", "eaves/fx"))
+    p.add_argument("--query", action="store_true", help="print the zone count and exit")
+    p.add_argument("--test", help="run one effect without MQTT")
+    p.add_argument("--seconds", type=float, default=20)
+    p.add_argument("--colors", default=None, help="JSON color list for --test")
+    p.add_argument("--brightness", type=float, default=float(env("FX_BRIGHTNESS", "80")),
+                   help="direct mode: brightness 1-100 for looks that don't set one (env FX_BRIGHTNESS)")
+    p.add_argument("--speed", type=float, default=1.0)
+    p.add_argument("--dark", default=env("FX_DARK", ""),
+                   help="comma list of always-dark zones, used when a command has no 'dark' list (env FX_DARK)")
+    p.add_argument("--http-port", type=int, default=int(env("FX_HTTP_PORT", "8787")),
+                   help="port for the web page and status widget (0 = off)")
+    p.add_argument("--action-hosts", default=env("FX_HTTP_ACTION_HOSTS", ""),
+                   help="comma list of IPs allowed to press widget buttons (empty = anyone)")
+    p.add_argument("--looks", default=env("FX_LOOKS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "looks.yaml")),
+                   help="looks file (env FX_LOOKS)")
+    p.add_argument("--crossfade", type=float, default=float(env("FX_CROSSFADE", "1.0")),
+                   help="seconds to blend from the old look to a new one (0 = cut)")
+    p.add_argument("--mode", choices=["direct", "homeassistant"], default=env("FX_LOOK_MODE", "direct"),
+                   help="direct: the engine starts looks itself; homeassistant: it asks Home Assistant to "
+                        "(publishes <topic>/request) so your own scripts stay in charge (env FX_LOOK_MODE)")
+    p.add_argument("--white", type=int, default=int(env("FX_WHITE_K", "2700")),
+                   help="direct mode: kelvin for the Normal (white) look (env FX_WHITE_K)")
+    p.add_argument("--public-url", default=env("FX_PUBLIC_URL", ""),
+                   help="where people reach the web page, e.g. https://fx.example.com/ (env FX_PUBLIC_URL)")
+    p.add_argument("--links", default=env("FX_LINKS", ""),
+                   help='widget links as JSON, e.g. [{"label": "Eaves", "url": "https://..."}]')
+    p.add_argument("-v", "--verbose", action="store_true")
+    a = p.parse_args()
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if not a.host:
+        p.error("--host / LIFX_HOST is required")
+
+    if a.query:
+        print(query_zone_count(a.host))
+        return
+
+    engine = Engine(a.host, a.zones, a.fps, [int(x) for x in a.dark.split(",") if x.strip().isdigit()], a.crossfade)
+    engine.mode, engine.brightness, engine.white_k = a.mode, int(a.brightness), a.white
+    looks = Looks(a.looks if a.looks and os.path.exists(a.looks) else None)
+
+    async def runner():
+        task = asyncio.create_task(engine.run())
+        if a.test:
+            cmd = {"effect": a.test, "brightness": a.brightness, "speed": a.speed}
+            if a.colors:
+                cmd["colors"] = json.loads(a.colors)
+            engine.handle(cmd)
+            await asyncio.sleep(a.seconds)
+            engine.handle({"effect": "stop"})
+            task.cancel()
+            return
+        if a.mqtt_host:
+            start_mqtt(engine, a, looks)
+        elif a.mode == "homeassistant":
+            p.error("homeassistant mode needs MQTT (--mqtt-host / MQTT_HOST)")
+        else:
+            log.info("no MQTT_HOST: web page only (no Home Assistant entities)")
+        if a.http_port:
+            links = json.loads(a.links) if a.links.strip() else []
+            hosts = {h.strip() for h in a.action_hosts.split(",") if h.strip()}
+            start_http(Widget(engine, looks, links, a.public_url), a.http_port, hosts)
+        elif not a.mqtt_host:
+            p.error("nothing to do: set MQTT_HOST and/or FX_HTTP_PORT")
+        await task
+
+    try:
+        asyncio.run(runner())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+
+
+if __name__ == "__main__":
+    main()
