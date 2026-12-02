@@ -18,6 +18,8 @@ MQTT (base topic FX_TOPIC, default eaves/fx):
   overlay      hold some zones at one color for a while, on top of the effect:
                {"zones": [0, 1, 2], "color": "white", "brightness": 100, "seconds": 300}, {"clear": true}
   look/set     a look name or id (the Look select in Home Assistant)
+  white/set    {"kelvin": 2700, "brightness": 80}: plain white
+  holiday/start  start tonight's holiday look (for a sunset automation; not counted as a pick)
   brightness/set   1-100 (direct mode)
   state        retained JSON of the running command (effect "off" when idle)
   look         retained name of the running look
@@ -31,6 +33,8 @@ HTTP (FX_HTTP_PORT, default 8787):
   GET  /dashboard.json      status widget: current look, frame rate, strip power, recent looks
   GET  /frame.json, /looks.json   what the page polls
   POST /looks/<id>, /actions/<id>  start a look (only from FX_HTTP_ACTION_HOSTS, if set)
+  POST /stars/<id>          star / unstar a look
+  POST /white?kelvin=2700&brightness=80, /brightness?value=60
   GET  /healthz
 
 Colors: [r,g,b] (0-255), "white" (soft mixed white that sits well next to colors), or a
@@ -255,8 +259,26 @@ class Looks:
         v["name"] = look["name"]
         return {"script": "eave_fx", "variables": v}
 
+    def holiday(self, day=None):
+        """(calendar entry name, [look ids]) for the given date (default today), or (None, [])."""
+        import datetime
+        day = day or datetime.date.today()
+        for entry in self.calendar:
+            try:
+                a, b = _cal_date(day.year, entry["from"]), _cal_date(day.year, entry["to"])
+                hit = a <= day <= b if a <= b else (day >= a or day <= b)  # ranges can wrap the new year
+            except Exception as exc:
+                log.warning("calendar entry %r: %s", entry.get("name"), exc)
+                continue
+            if hit:
+                ids = [x for x in entry.get("looks") or [] if self.find(x)]
+                if ids:
+                    return entry.get("name"), ids
+        return None, []
+
     def tonight(self, day=None):
-        """(calendar entry name, look) for the given date (default today), or (None, None)."""
+        """(calendar entry name, look) by simple rotation, or (None, None). The engine uses
+        State.tonight, which weighs the draw by stars and picks."""
         import datetime
         day = day or datetime.date.today()
         for entry in self.calendar:
@@ -271,6 +293,96 @@ class Looks:
                 if ids:
                     return entry.get("name"), self.find(ids[day.toordinal() % len(ids)])  # take turns, night by night
         return None, None
+
+
+class State:
+    """What the household likes: starred looks, how often each look was picked by hand, and the
+    looks drawn for recent holiday nights. Kept in a small JSON file (FX_STATE)."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.lock = threading.RLock()
+        self.data = {"stars": [], "picks": {}, "nights": []}
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.data.update({k: saved[k] for k in self.data if k in saved})
+            except Exception as exc:
+                log.error("state %s: %s (starting fresh)", path, exc)
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=1)
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            log.error("can't save state to %s: %s", self.path, exc)
+
+    def starred(self, lid):
+        return lid in self.data["stars"]
+
+    def toggle_star(self, lid):
+        """-> True if the look is starred now."""
+        with self.lock:
+            stars = self.data["stars"]
+            if lid in stars:
+                stars.remove(lid)
+            else:
+                stars.append(lid)
+            self.save()
+            return lid in stars
+
+    def pick(self, lid):
+        with self.lock:
+            self.data["picks"][lid] = self.data["picks"].get(lid, 0) + 1
+            self.save()
+
+    def picks(self, lid):
+        return int(self.data["picks"].get(lid, 0))
+
+    def weight(self, lid):
+        """Tickets in the holiday draw: 1, +1 per hand pick (up to +10), +5 when starred."""
+        return 1 + min(self.picks(lid), 10) + (5 if self.starred(lid) else 0)
+
+    def tonight(self, looks, day=None):
+        """(holiday name, look) for the date: a draw weighted by stars and picks, made once per day
+        and kept (so picking looks during the evening doesn't change it), and not a repeat of the
+        last two nights when there's a choice. (None, None) when it's no holiday."""
+        import datetime
+        day = day or datetime.date.today()
+        name, ids = looks.holiday(day)
+        if not ids:
+            return None, None
+        key = day.isoformat()
+        with self.lock:
+            nights = [n for n in self.data["nights"] if isinstance(n, list) and len(n) == 2]
+            for d, lid in nights:
+                if d == key and lid in ids:
+                    return name, looks.find(lid)
+            recent = [lid for d, lid in sorted(nights) if d < key][-2:]
+            pool = [x for x in ids if x not in recent] or ids
+            lid = random.Random(day.toordinal()).choices(pool, weights=[self.weight(x) for x in pool])[0]
+            nights = [n for n in nights if n[0] != key] + [[key, lid]]
+            self.data["nights"] = sorted(nights)[-14:]
+            self.save()
+        return name, looks.find(lid)
+
+    def favorites(self, looks, limit=8):
+        """Starred looks, then the most-picked ones (2+ picks), then looks.yaml's favorites."""
+        top = sorted((lid for lid, n in self.data["picks"].items() if n >= 2), key=lambda x: -self.picks(x))
+        out = []
+        for lid in list(self.data["stars"]) + top + list(looks.favorites):
+            if lid not in out and looks.find(lid):
+                out.append(lid)
+        out = out[:limit]
+        if "off" in looks.favorites and "off" not in out and out:
+            out[-1] = "off"  # keep a way to switch off on the widget
+        return out
 
 
 # ----------------------------------------------------------------------------- colors
@@ -696,6 +808,7 @@ class Engine:
         self.brightness = 80      # direct mode: brightness for looks that don't set their own
         self.white_k = 2700       # direct mode: the "Normal (white)" look
         self.on_brightness = lambda v: None
+        self.on_pick = lambda cmd: None  # a look was picked by hand (cmd carried "src": "tap")
         self.fps_now = None  # None until a full 2 s window of the current look has been measured
         self._rate_t, self._rate_f = time.monotonic(), 0
         log.info("LIFX %s: %d zones, %.0f fps", host, self.zones, fps)
@@ -729,8 +842,9 @@ class Engine:
             self.overlay = ov = None
         return ov
 
-    def start_look(self, look):
-        """Direct mode: start a look from looks.yaml right here."""
+    def start_look(self, look, manual=True):
+        """Direct mode: start a look from looks.yaml right here. manual: picked by a person (counts
+        toward favorites and the holiday draw), not by the calendar."""
         lid = look.get("id")
         if lid == "off":
             self.handle({"effect": "stop"})
@@ -742,6 +856,8 @@ class Engine:
             cmd = {k: look[k] for k in ("effect", "colors", "block", "speed") if k in look}
         cmd["brightness"] = look.get("brightness", self.brightness)
         cmd["name"] = look["name"]
+        if manual:
+            cmd["src"] = "tap"
         self.sock.sendto(set_light_power(True, 0), (self.host, LIFX_PORT))
         self.handle(cmd)
 
@@ -752,10 +868,12 @@ class Engine:
         self.on_brightness(self.brightness)
         cmd = self.cmd
         if cmd:
-            self.handle({**cmd, "brightness": self.brightness})
+            self.handle({**cmd, "brightness": self.brightness})  # not a new pick: no "src"
 
     def handle(self, cmd):
         """Start / stop an effect. Safe to call from any thread."""
+        cmd = dict(cmd)
+        tapped = cmd.pop("src", None) == "tap"  # picked by hand; not kept, so a resume doesn't count again
         name = str(cmd.get("effect", "stop")).lower()
         # Starting from idle (a white look or off): read what the strip shows, to fade from it.
         idle_view = None
@@ -793,6 +911,8 @@ class Engine:
             self.sock.sendto(stop_firmware_effect(), (self.host, LIFX_PORT))
             log.info("start %s: %s", name, json.dumps({k: v for k, v in cmd.items() if k != "dark"}))
             self.on_state(cmd)
+        if tapped:
+            self.on_pick(cmd)
 
     def render_once(self):
         dur = 1000 / self.fps
@@ -878,16 +998,45 @@ def current_look_name(engine, looks, power=None):
     return "Lights off" if power is False else "Normal (white)"
 
 
-def start_look(engine, looks, look):
+def start_look(engine, looks, look, manual=True):
     """Start a look: here (direct mode), or by asking Home Assistant (homeassistant mode).
+    manual: picked by a person (counts toward favorites and the holiday draw).
     Returns False if it couldn't be started."""
     if engine.mode == "homeassistant":
-        return bool(engine.request and engine.request(looks.request(look)))
-    engine.start_look(look)
+        req = looks.request(look)
+        if manual and req.get("script") == "eave_fx":
+            req = {**req, "variables": {**req["variables"], "src": "tap"}}
+        return bool(engine.request and engine.request(req))
+    engine.start_look(look, manual)
     return True
 
 
-def start_mqtt(engine, args, looks):
+def set_white(engine, kelvin=None, brightness=None):
+    """One-tap white at a color temperature and brightness. Returns False if it couldn't be done."""
+    k = max(1500, min(9000, int(float(kelvin or engine.white_k))))
+    b = max(1, min(100, int(float(brightness or engine.brightness))))
+    engine.white_k = k
+    if engine.mode == "homeassistant":
+        return bool(engine.request and engine.request({"script": "eave_white", "variables": {"kelvin": k, "brightness": b}}))
+    engine.brightness = b
+    engine.on_brightness(b)
+    engine.start_look({"id": "normal", "name": "Normal (white)"}, manual=False)
+    return True
+
+
+def set_level(engine, value):
+    """Brightness 1-100 for whatever is on: the running effect, or the white look."""
+    v = max(1, min(100, int(float(value))))
+    if engine.mode == "homeassistant":
+        engine.brightness = v
+        if engine.cmd is None:  # a still white look from Home Assistant
+            return set_white(engine, engine.white_k, v)
+        return bool(engine.request and engine.request({"script": "brightness", "variables": {"value": v}}))
+    engine.set_brightness(v)
+    return True
+
+
+def start_mqtt(engine, args, looks, state=None):
     import paho.mqtt.client as mqtt
 
     base = args.topic.rstrip("/")
@@ -910,8 +1059,10 @@ def start_mqtt(engine, args, looks):
 
     engine.on_state = publish_state
 
+    state = state or State()
+
     def publish_holiday():
-        name, look = looks.tonight()
+        name, look = state.tonight(looks)
         client.publish(base + "/holiday", json.dumps({"look": look["name"] if look else "None",
                                                       "holiday": name or "None"}), retain=True)
 
@@ -949,6 +1100,8 @@ def start_mqtt(engine, args, looks):
         c.subscribe(base + "/overlay")
         c.subscribe(base + "/look/set")
         c.subscribe(base + "/brightness/set")
+        c.subscribe(base + "/white/set")
+        c.subscribe(base + "/holiday/start")
         if engine.cmd is None:
             # Just started: pick up the look that was running before a restart or redeploy (the
             # retained state), instead of leaving the eaves on a still frame.
@@ -1014,6 +1167,18 @@ def start_mqtt(engine, args, looks):
                 if engine.mode == "direct":
                     engine.set_brightness(text)
                 return
+            if msg.topic.endswith("/white/set"):  # {"kelvin": 2700, "brightness": 80} (either may be left out)
+                w = json.loads(text or "{}") if text.strip().startswith("{") else {"kelvin": text}
+                set_white(engine, w.get("kelvin"), w.get("brightness"))
+                return
+            if msg.topic.endswith("/holiday/start"):  # sunset: tonight's holiday look (not a hand pick)
+                name, look = state.tonight(looks)
+                if look:
+                    log.info("holiday: %s look tonight is %s", name, look["name"])
+                    start_look(engine, looks, look, manual=False)
+                else:
+                    log.info("holiday/start: no holiday tonight")
+                return
             cmd = json.loads(text or "{}")
             if msg.topic.endswith("/overlay"):
                 engine.handle_overlay(cmd if isinstance(cmd, dict) else {"clear": True})
@@ -1072,7 +1237,8 @@ class Widget:
     """Serves the status widget (dashboard.json) and the web page. Look buttons start looks the
     same way the Look select does (start_look: here, or through Home Assistant)."""
 
-    def __init__(self, engine, looks, links=None, public_url=""):
+    def __init__(self, engine, looks, links=None, public_url="", state=None):
+        self.state = state or State()
         self.public_url = public_url
         self.e = engine
         self.looks = looks
@@ -1098,7 +1264,7 @@ class Widget:
         return p
 
     def favorites(self):
-        favs = [self.looks.find(x) for x in self.looks.favorites] or BUILTIN_LOOKS
+        favs = [self.looks.find(x) for x in self.state.favorites(self.looks)] or BUILTIN_LOOKS
         return [l for l in favs if l][:8]
 
     def dashboard(self):
@@ -1144,7 +1310,7 @@ class Widget:
         ]
         if streaming:
             stats.insert(1, {"label": "Brightness", "value": int(float(cmd.get("brightness", 80))), "unit": "%"})
-        holiday, tonight = self.looks.tonight()
+        holiday, tonight = self.state.tonight(self.looks)
         if tonight:
             stats.append({"label": f"{holiday} look tonight", "value": tonight["name"]})
         items = [{"title": label, "subtitle": _ago(ts), "status": "ok" if i == 0 and streaming else None}
@@ -1191,8 +1357,26 @@ class Widget:
             if frame and self.power() is False:
                 frame = [(0.0, 0.0, 0.0, 3500)] * len(frame)
         return {"v": PAGE_VERSION, "zones": [hsvk_hex(*z) for z in frame], "dark": sorted(e.dark or e.default_dark),
+                "kelvin": e.white_k, "brightness": int(float(cmd.get("brightness", e.brightness))) if cmd else e.brightness,
                 "look": e.label(cmd) if cmd else current_look_name(e, self.looks, self.power()),
                 "effect": cmd.get("effect") if cmd else None, "fps": round(fps, 1) if fps else None}
+
+    def star(self, look_id):
+        look = self.looks.find(look_id)
+        if not look or look["id"] in ("normal", "off"):
+            return 404, f"No look {look_id!r} to star."
+        on = self.state.toggle_star(look["id"])
+        return 200, f"{look['name']} {'added to' if on else 'removed from'} favorites."
+
+    def white(self, kelvin=None, brightness=None):
+        if not set_white(self.e, kelvin, brightness):
+            return 503, "Not connected to Home Assistant, so white couldn't be set."
+        return 200, f"White, {self.e.white_k} K."
+
+    def level(self, value):
+        if not set_level(self.e, value):
+            return 503, "Not connected to Home Assistant, so brightness couldn't be set."
+        return 200, f"Brightness {int(float(value))}%."
 
     def looks_json(self):
         groups = []
@@ -1201,8 +1385,9 @@ class Widget:
                 groups.append({"name": l.get("group") or "Looks", "looks": []})
             groups[-1]["looks"].append({k: l[k] for k in ("id", "name", "icon", "effect", "swatch", "confirm")
                                         if k in l})
-        holiday, tonight = self.looks.tonight()
+        holiday, tonight = self.state.tonight(self.looks)
         return {"favorites": [l["id"] for l in self.favorites()], "groups": groups,
+                "stars": list(self.state.data["stars"]), "picks": dict(self.state.data["picks"]),
                 "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None}
 
 
@@ -1213,8 +1398,8 @@ PAGE = r"""<!doctype html>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23ffb347' d='M12 3 2 12h3v8h14v-8h3z'/></svg>">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
 <style>
-:root{--bg:#0d1015;--panel:#151a21;--card:#1a2029;--line:#262e3a;--text:#e9edf2;--muted:#8d97a6;--accent:#7aa7ff}
-@media (prefers-color-scheme: light){:root{--bg:#f3f5f8;--panel:#fff;--card:#fff;--line:#e1e5eb;--text:#1a1f26;--muted:#5f6876;--accent:#2f6fe0}}
+:root{--bg:#0d1015;--panel:#151a21;--card:#1a2029;--line:#262e3a;--text:#e9edf2;--muted:#8d97a6;--accent:#7aa7ff;--star:#ffc24a}
+@media (prefers-color-scheme: light){:root{--bg:#f3f5f8;--panel:#fff;--card:#fff;--line:#e1e5eb;--text:#1a1f26;--muted:#5f6876;--accent:#2f6fe0;--star:#e0a000}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .wrap{max-width:1080px;margin:0 auto;padding:0 20px}
@@ -1223,9 +1408,21 @@ header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px so
 h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px}
 .now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .now b{color:var(--text);font-weight:600}
-.house{margin:14px 0;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:16px 14px 12px;position:relative}
+.house{margin:14px 0 12px;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:16px 14px 12px;position:relative}
 .house::before{content:"";position:absolute;left:14px;right:14px;top:31px;height:2px;background:#202833;border-radius:2px}
 canvas{display:block;width:100%;height:32px;position:relative}
+.controls{display:grid;grid-template-columns:auto 1fr 1fr;gap:12px 18px;align-items:center;margin:0 0 14px}
+.white{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:12px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
+.white .mdi{font-size:20px;color:#ffd9a0}
+.white.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.slider{display:flex;flex-direction:column;gap:4px;min-width:0}
+.slider label{display:flex;justify-content:space-between;font-size:13px;color:var(--muted)}
+.slider label b{color:var(--text);font-weight:600}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:10px;border-radius:6px;background:var(--line);outline:none;margin:6px 0}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;border:2px solid #0006;box-shadow:0 1px 4px #0008;cursor:pointer}
+input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;background:#fff;border:2px solid #0006;cursor:pointer}
+#kelvin{background:linear-gradient(90deg,#ff9b3d,#ffc68a,#fff1df,#e9f1ff,#bcd6ff)}
+#bright{background:linear-gradient(90deg,#2a2f38,#fff5e6)}
 nav{display:flex;gap:8px;overflow-x:auto;padding-bottom:14px;scrollbar-width:none}nav::-webkit-scrollbar{display:none}
 nav button{flex:none;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;cursor:pointer}
 nav button[aria-selected=true]{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -1239,21 +1436,32 @@ main{padding-top:18px;padding-bottom:40px}
 .look .mdi{font-size:30px;line-height:1;filter:drop-shadow(0 0 8px var(--glow))}
 .look .nm{font-size:14px;font-weight:500}
 .look .live{position:absolute;top:8px;right:10px;font-size:11px;color:var(--accent);font-weight:700;letter-spacing:.4px}
+.star{position:absolute;top:4px;left:4px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;border-radius:10px;font-size:20px;opacity:.55}
+.star:hover{opacity:1;background:#ffffff10}
+.star.on{color:var(--star);opacity:1}
+.star .mdi{font-size:20px;filter:none}
 .sw{display:flex;width:calc(100% + 20px);height:6px;margin-top:auto}.sw span{flex:1}
+.hint{color:var(--muted);font-size:13px;margin:14px 0 0}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006}
 .toast.show{opacity:1}
+@media (max-width:620px){.controls{grid-template-columns:1fr 1fr}.white{grid-column:1/-1;justify-content:center}}
 @media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}.top{flex-direction:column;gap:2px}}
 </style></head><body>
 <header><div class="wrap">
   <div class="top"><h1>Eave lights</h1><div class="now" id="now">Loading…</div></div>
   <div class="house"><canvas id="strip" aria-label="Live view of the lights"></canvas></div>
+  <div class="controls">
+    <button class="white" id="white" title="Plain white at the warmth and brightness below"><i class="mdi mdi-white-balance-sunny"></i>White</button>
+    <div class="slider"><label for="kelvin">Warmth <b id="kv">2700 K</b></label><input id="kelvin" type="range" min="2200" max="6500" step="100" value="2700"></div>
+    <div class="slider"><label for="bright">Brightness <b id="bv">80%</b></label><input id="bright" type="range" min="1" max="100" step="1" value="80"></div>
+  </div>
   <nav id="tabs" role="tablist"></nav>
 </div></header>
-<main class="wrap"><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div></main>
+<main class="wrap"><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div><p class="hint" id="hint"></p></main>
 <div class="toast" id="toast" role="status"></div>
 <script>
 const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant"};
-let data=null,tab=null,current="",version=null;
+let data=null,tab=null,current="",version=null,dragging=null;
 const $=id=>document.getElementById(id);
 function toast(t){const el=$("toast");el.textContent=t;el.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove("show"),2500)}
 function names(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
@@ -1265,24 +1473,39 @@ function tabs(){
 }
 function mainColor(l){const sw=l.swatch||[];return sw.find(c=>!/^#?f[0-9a-f]{5}$|white/i.test(c))||sw[0]||"var(--accent)"}
 function grid(){
-  const all=data.groups.flatMap(g=>g.looks), list=tab==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):data.groups.find(g=>g.name===tab).looks;
+  const all=data.groups.flatMap(g=>g.looks), stars=new Set(data.stars||[]);
+  const list=tab==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):data.groups.find(g=>g.name===tab).looks;
   $("grid").replaceChildren(...list.map(l=>{
-    const b=document.createElement("button");b.className="look"+(l.name===current?" on":"");b.setAttribute("aria-label",l.name);
+    const b=document.createElement("div");b.className="look"+(l.name===current?" on":"");b.setAttribute("role","button");b.tabIndex=0;b.setAttribute("aria-label",l.name);
     const ic=document.createElement("i"),cls=(l.icon||"").startsWith("mdi:")?"mdi-"+l.icon.slice(4):(FALLBACK[l.effect]||"mdi-palette");
     ic.className="mdi "+(l.id==="off"?"mdi-power":l.id==="normal"?"mdi-home-lightbulb":cls);
     const c=l.id==="off"?"var(--muted)":mainColor(l);ic.style.color=c;ic.style.setProperty("--glow",c.startsWith("var")?"transparent":c+"66");
     const nm=document.createElement("span");nm.className="nm";nm.textContent=l.name;
     const sw=document.createElement("span");sw.className="sw";(l.swatch||[]).forEach(col=>{const s=document.createElement("span");s.style.background=col;sw.append(s)});
-    b.append(ic,nm,sw);if(l.name===current){const lv=document.createElement("span");lv.className="live";lv.textContent="ON";b.append(lv)}
-    b.onclick=()=>start(l);return b}));
+    b.append(ic,nm,sw);
+    if(l.id!=="off"&&l.id!=="normal"){const st=document.createElement("button");const on=stars.has(l.id);st.className="star"+(on?" on":"");st.title=on?"Remove from favorites":"Add to favorites";st.setAttribute("aria-label",st.title+": "+l.name);
+      st.innerHTML='<i class="mdi '+(on?"mdi-star":"mdi-star-outline")+'"></i>';st.onclick=e=>{e.stopPropagation();star(l)};b.append(st)}
+    if(l.name===current){const lv=document.createElement("span");lv.className="live";lv.textContent="ON";b.append(lv)}
+    b.onclick=()=>start(l);b.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();start(l)}};return b}));
   const t=$("tonight");t.replaceChildren();
   if(data.tonight){const i=document.createElement("i");i.className="mdi mdi-calendar-star";t.append(i,data.tonight.holiday+" look tonight: "+data.tonight.look)}
+  $("hint").textContent=tab==="Favorites"?"Favorites are the looks you star, then the ones picked most. Starred and often-picked looks also come up more on holiday nights.":"";
 }
+async function post(path){const r=await fetch(path,{method:"POST"});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||("HTTP "+r.status));return j}
 async function start(l){
   if(l.confirm&&!confirm(l.confirm))return;
   toast("Starting "+l.name+"…");
-  try{const r=await fetch("looks/"+encodeURIComponent(l.id),{method:"POST"});const j=await r.json();toast(j.message||("HTTP "+r.status))}catch(e){toast("Couldn't reach the engine")}
+  try{toast((await post("looks/"+encodeURIComponent(l.id))).message||"Started")}catch(e){toast(e.message||"Couldn't reach the engine")}
 }
+async function star(l){
+  try{const j=await post("stars/"+encodeURIComponent(l.id));data=await (await fetch("looks.json",{cache:"no-store"})).json();grid();toast(j.message)}catch(e){toast(e.message)}
+}
+async function loadLooks(){data=await (await fetch("looks.json",{cache:"no-store"})).json()}
+function showK(){$("kv").textContent=$("kelvin").value+" K"} function showB(){$("bv").textContent=$("bright").value+"%"}
+$("kelvin").oninput=()=>{dragging="k";showK()};$("bright").oninput=()=>{dragging="b";showB()};
+$("kelvin").onchange=async()=>{dragging=null;try{toast((await post("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)).message)}catch(e){toast(e.message)}};
+$("bright").onchange=async()=>{dragging=null;try{toast((await post("brightness?value="+$("bright").value)).message)}catch(e){toast(e.message)}};
+$("white").onclick=async()=>{try{toast((await post("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)).message)}catch(e){toast(e.message)}};
 function draw(f){
   const c=$("strip"),dpr=window.devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
   const x=c.getContext("2d");x.scale(dpr,dpr);x.clearRect(0,0,w,h);const n=f.zones.length||120,step=w/n,r=Math.max(1.4,Math.min(4.5,step/2.4));
@@ -1294,11 +1517,14 @@ async function poll(){
     version=version||f.v;draw(f);
     const was=current;current=f.look;const now=$("now");now.replaceChildren();const b=document.createElement("b");b.textContent=f.look;
     now.append(b,(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
+    $("white").classList.toggle("on",f.look==="Normal (white)");
+    if(dragging!=="k"&&f.kelvin&&document.activeElement!==$("kelvin")){$("kelvin").value=f.kelvin;showK()}
+    if(dragging!=="b"&&f.brightness&&document.activeElement!==$("bright")){$("bright").value=f.brightness;showB()}
     if(data&&was!==current)grid()}catch(e){$("now").textContent="Engine not answering"}
   setTimeout(poll,document.hidden?3000:250);
 }
 window.addEventListener("hashchange",()=>{const h=decodeURIComponent(location.hash.slice(1));if(data&&names().includes(h)&&h!==tab){tab=h;tabs();grid()}});
-(async()=>{data=await (await fetch("looks.json")).json();tabs();grid();poll()})();
+(async()=>{await loadLooks();tabs();grid();poll()})();
 </script></body></html>
 """
 
@@ -1338,14 +1564,25 @@ def start_http(widget, port, action_hosts):
                 self._send(404, {"message": "not found"})
 
         def do_POST(self):
-            path = self.path.split("?")[0]
-            prefix = next((p for p in ("/actions/", "/looks/") if path.startswith(p)), None)
-            if not prefix:
-                return self._send(404, {"message": "not found"})
+            from urllib.parse import parse_qs, unquote, urlsplit
+            u = urlsplit(self.path)
+            path, q = unquote(u.path), {k: v[-1] for k, v in parse_qs(u.query).items()}
             if action_hosts and self.client_address[0] not in action_hosts:
-                log.warning("refused look button from %s", self.client_address[0])
-                return self._send(403, {"message": "Look buttons aren't allowed from this address (FX_HTTP_ACTION_HOSTS)."})
-            code, msg = widget.start(path[len(prefix):])
+                log.warning("refused %s from %s", path, self.client_address[0])
+                return self._send(403, {"message": "Buttons aren't allowed from this address (FX_HTTP_ACTION_HOSTS)."})
+            try:
+                if path.startswith("/actions/") or path.startswith("/looks/"):
+                    code, msg = widget.start(path.split("/", 2)[2])
+                elif path.startswith("/stars/"):
+                    code, msg = widget.star(path[len("/stars/"):])
+                elif path == "/white":
+                    code, msg = widget.white(q.get("kelvin"), q.get("brightness"))
+                elif path == "/brightness":
+                    code, msg = widget.level(q.get("value", "80"))
+                else:
+                    code, msg = 404, "not found"
+            except (TypeError, ValueError) as exc:
+                code, msg = 400, f"Bad value: {exc}"
             self._send(code, {"message": msg})
 
         def log_message(self, fmt, *args):
@@ -1395,6 +1632,9 @@ def main():
                    help="direct mode: kelvin for the Normal (white) look (env FX_WHITE_K)")
     p.add_argument("--public-url", default=env("FX_PUBLIC_URL", ""),
                    help="where people reach the web page, e.g. https://fx.example.com/ (env FX_PUBLIC_URL)")
+    p.add_argument("--state", default=env("FX_STATE", "/data/state.json" if os.path.isdir("/data") else
+                   os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")),
+                   help="file for stars, pick counts and recent holiday nights (env FX_STATE)")
     p.add_argument("--links", default=env("FX_LINKS", ""),
                    help='widget links as JSON, e.g. [{"label": "Eaves", "url": "https://..."}]')
     p.add_argument("-v", "--verbose", action="store_true")
@@ -1411,6 +1651,14 @@ def main():
     engine = Engine(a.host, a.zones, a.fps, [int(x) for x in a.dark.split(",") if x.strip().isdigit()], a.crossfade)
     engine.mode, engine.brightness, engine.white_k = a.mode, int(a.brightness), a.white
     looks = Looks(a.looks if a.looks and os.path.exists(a.looks) else None)
+    state = State(a.state)
+
+    def count_pick(cmd):
+        look = looks.find(cmd.get("name"))
+        if look and look["id"] not in ("normal", "off"):
+            state.pick(look["id"])
+
+    engine.on_pick = count_pick
 
     async def runner():
         task = asyncio.create_task(engine.run())
@@ -1424,7 +1672,7 @@ def main():
             task.cancel()
             return
         if a.mqtt_host:
-            start_mqtt(engine, a, looks)
+            start_mqtt(engine, a, looks, state)
         elif a.mode == "homeassistant":
             p.error("homeassistant mode needs MQTT (--mqtt-host / MQTT_HOST)")
         else:
@@ -1432,7 +1680,7 @@ def main():
         if a.http_port:
             links = json.loads(a.links) if a.links.strip() else []
             hosts = {h.strip() for h in a.action_hosts.split(",") if h.strip()}
-            start_http(Widget(engine, looks, links, a.public_url), a.http_port, hosts)
+            start_http(Widget(engine, looks, links, a.public_url, state), a.http_port, hosts)
         elif not a.mqtt_host:
             p.error("nothing to do: set MQTT_HOST and/or FX_HTTP_PORT")
         await task

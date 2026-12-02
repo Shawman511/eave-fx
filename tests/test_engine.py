@@ -150,3 +150,103 @@ def test_action_hosts_are_enforced():
         assert err.value.code == 403
     finally:
         srv.shutdown()
+
+
+# --------------------------------------------------------------------- stars, picks, holiday draw, white
+
+def test_stars_and_picks_are_saved(tmp_path):
+    path = str(tmp_path / "state.json")
+    st = fx.State(path)
+    assert st.toggle_star("icy_twinkle") is True
+    st.pick("candy_cane_chase")
+    st.pick("candy_cane_chase")
+    again = fx.State(path)
+    assert again.starred("icy_twinkle") and again.picks("candy_cane_chase") == 2
+    assert again.weight("icy_twinkle") == 6 and again.weight("candy_cane_chase") == 3
+    assert again.toggle_star("icy_twinkle") is False
+
+
+def test_favorites_stars_then_most_picked_then_defaults(tmp_path):
+    looks = fx.Looks(LOOKS)
+    st = fx.State(str(tmp_path / "s.json"))
+    st.toggle_star("flame")
+    for _ in range(3):
+        st.pick("rainbow")
+    st.pick("meteor")  # one pick isn't enough to be a favorite
+    favs = st.favorites(looks)
+    assert favs[:2] == ["flame", "rainbow"] and "meteor" not in favs
+    assert len(favs) == 8 and favs[-1] == "off"
+
+
+def test_hand_picks_are_counted_once():
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    looks = fx.Looks(LOOKS)
+    picked = []
+    e.on_pick = lambda cmd: picked.append(cmd["name"])
+    fx.start_look(e, looks, looks.find("candy_cane_chase"))
+    e.set_brightness(40)                                           # restarting the look isn't a new pick
+    fx.start_look(e, looks, looks.find("christmas_meteor"), manual=False)  # the calendar isn't a pick
+    assert picked == ["Candy cane chase"]
+    assert "src" not in e.cmd, "src isn't kept, so a resume after restart doesn't count again"
+
+
+def test_holiday_draw_is_weighted_stable_and_avoids_repeats(tmp_path):
+    import datetime
+    looks = fx.Looks(LOOKS)
+    st = fx.State(str(tmp_path / "s.json"))
+    day = datetime.date(2026, 12, 10)
+    first = st.tonight(looks, day)[1]["id"]
+    st.toggle_star("icy_twinkle")
+    assert st.tonight(looks, day)[1]["id"] == first, "tonight's look stays put once drawn"
+    nights = [st.tonight(looks, day + datetime.timedelta(days=d))[1]["id"] for d in range(1, 16)]
+    assert all(a != b for a, b in zip(nights, nights[1:])), "never the same two nights running"
+    for _ in range(10):
+        st.pick("candy_cane_chase")
+    st.data["nights"] = []
+    many = [st.tonight(looks, datetime.date(2026, 11, 28) + datetime.timedelta(days=d))[1]["id"] for d in range(28)]
+    assert many.count("candy_cane_chase") > 28 / 12, "picked and starred looks come up more often"
+    assert st.tonight(looks, datetime.date(2026, 8, 1)) == (None, None)
+
+
+def test_white_and_brightness_direct_mode():
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    assert fx.set_white(e, 4000, 60)
+    assert e.cmd["colors"] == [4000] and e.cmd["brightness"] == 60 and e.cmd["name"] == "Normal (white)"
+    assert fx.set_level(e, 30) and e.cmd["brightness"] == 30
+
+
+def test_white_and_brightness_homeassistant_mode():
+    e = engine()
+    e.mode = "homeassistant"
+    asked = []
+    e.request = lambda payload: asked.append(payload) or True
+    fx.set_white(e, 3000, 70)
+    fx.set_level(e, 40)  # nothing streaming: Home Assistant's white look gets the new brightness
+    e.cmd = {"effect": "chase", "brightness": 50}
+    fx.set_level(e, 20)
+    assert asked == [{"script": "eave_white", "variables": {"kelvin": 3000, "brightness": 70}},
+                     {"script": "eave_white", "variables": {"kelvin": 3000, "brightness": 40}},
+                     {"script": "brightness", "variables": {"value": 20}}]
+
+
+def test_http_stars_white_brightness(tmp_path):
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    looks = fx.Looks(LOOKS)
+    srv = fx.start_http(fx.Widget(e, looks, state=fx.State(str(tmp_path / "s.json"))), 18797, set())
+    try:
+        base = "http://127.0.0.1:18797"
+
+        def post(p):
+            return json.loads(urllib.request.urlopen(urllib.request.Request(base + p, method="POST")).read())["message"]
+        assert "added to favorites" in post("/stars/flame")
+        data = json.loads(urllib.request.urlopen(base + "/looks.json").read())
+        assert data["stars"] == ["flame"] and data["favorites"][0] == "flame"
+        assert post("/white?kelvin=5000&brightness=55") == "White, 5000 K."
+        frame = json.loads(urllib.request.urlopen(base + "/frame.json").read())
+        assert frame["kelvin"] == 5000 and frame["brightness"] == 55 and frame["look"] == "Normal (white)"
+        assert post("/brightness?value=25") == "Brightness 25%."
+    finally:
+        srv.shutdown()
