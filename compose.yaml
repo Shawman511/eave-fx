@@ -11,3 +11,8 @@ services:
     volumes:
       # Your own looks (optional): edit looks.yaml next to this file, then `docker compose restart`.
       - ./looks.yaml:/app/looks.yaml:ro
+      # Stars, pick counts and recent holiday nights.
+      - eave-fx-data:/data
+
+volumes:
+  eave-fx-data:

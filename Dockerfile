@@ -7,8 +7,10 @@ COPY eave_fx.py looks.yaml ./
 
 # Unbuffered logs; the engine needs no root.
 ENV PYTHONUNBUFFERED=1
-RUN useradd --system --uid 10001 eavefx
+RUN useradd --system --uid 10001 eavefx && mkdir /data && chown eavefx /data
 USER eavefx
+# Stars, pick counts and recent holiday nights (state.json).
+VOLUME /data
 
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
