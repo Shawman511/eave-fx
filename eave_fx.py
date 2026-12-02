@@ -4,7 +4,8 @@
 Streams whole-strip frames to a LIFX multizone light (Permanent Outdoor, Z strips, Beam,
 neon) over the LAN protocol, 12 times a second, so effects run smoothly and locally, with no
 phone app and no cloud: twinkle, meteor, flame, candles, chase, glitter chase, fade, rainbow,
-breathe, light show, wipe, scanner, ripple, marquee flash, waves and static patterns.
+breathe, light show, wipe, scanner, ripple, marquee flash, waves, color-changing bulbs (cycle),
+shuffle and static patterns.
 Zones you mark as always-dark stay dark (for gaps, or windows you don't want lit).
 
 Looks (an effect + colors + speed) live in looks.yaml, with a holiday calendar. You pick
@@ -597,10 +598,62 @@ class Wave(Effect):
         return out
 
 
+class Cycle(Effect):
+    """Old-style color-changing bulbs: every bulb fades through the colors, one step ahead of its
+    neighbor, so side-by-side bulbs never match. Holds each color, then blends to the next.
+    speed 1.0 = 3 s per color."""
+    def frame(self, t, dt):
+        per = 3.0 / max(0.05, abs(self.speed))
+        n = len(self.pal)
+        out = []
+        for i in range(self.n):
+            x = t / per + (i // self.block)
+            k = int(math.floor(x))
+            u = x - k
+            f = max(0.0, (u - 0.55) / 0.45)  # hold, then fade
+            f = f * f * (3 - 2 * f)
+            c = mix(self.pal[k % n], self.pal[(k + 1) % n], f)
+            out.append((c[0], c[1], self.bri, c[2]))
+        return out
+
+
+class Shuffle(Effect):
+    """Random bulbs fade to a new color, never the same as their neighbors'.
+    speed 1.0 = about 6 bulbs a second."""
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        m = len(self.pal)
+        self.idx = [(i // self.block) % m for i in range(n)]
+        self.src = [self.pal[k] for k in self.idx]
+        self.f = [1.0] * n
+
+    def frame(self, t, dt):
+        m = len(self.pal)
+        for i in range(self.n):
+            if self.f[i] < 1.0:
+                self.f[i] = min(1.0, self.f[i] + dt / 0.5)
+        if m > 1:
+            for _ in range(int(6 * max(0.1, abs(self.speed)) * dt + random.random())):
+                i = random.randrange(self.n)
+                if self.f[i] < 1.0:
+                    continue
+                near = {self.idx[j] for j in (i - 1, i + 1) if 0 <= j < self.n} | {self.idx[i]}
+                choices = [k for k in range(m) if k not in near] or [k for k in range(m) if k != self.idx[i]]
+                self.src[i] = self.pal[self.idx[i]]
+                self.idx[i] = random.choice(choices)
+                self.f[i] = 0.0
+        out = []
+        for i in range(self.n):
+            f = self.f[i] * self.f[i] * (3 - 2 * self.f[i])
+            c = mix(self.src[i], self.pal[self.idx[i]], f)
+            out.append((c[0], c[1], self.bri, c[2]))
+        return out
+
+
 EFFECTS = {"static": Static, "pattern": Static, "chase": Chase, "fade": Fade, "twinkle": Twinkle,
            "meteor": Meteor, "flame": Flame, "flicker": Flicker, "rainbow": Rainbow, "breathe": Breathe,
            "show": Show, "wipe": Wipe, "scanner": Scanner, "glitter": Glitter, "ripple": Ripple,
-           "marquee": Marquee, "wave": Wave}
+           "marquee": Marquee, "wave": Wave, "cycle": Cycle, "shuffle": Shuffle}
 
 
 # ----------------------------------------------------------------------------- engine
@@ -1195,7 +1248,7 @@ main{padding-top:18px;padding-bottom:40px}
 <main class="wrap"><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div></main>
 <div class="toast" id="toast" role="status"></div>
 <script>
-const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves"};
+const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant"};
 let data=null,tab=null,current="",version=null;
 const $=id=>document.getElementById(id);
 function toast(t){const el=$("toast");el.textContent=t;el.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove("show"),2500)}

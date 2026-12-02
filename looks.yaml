@@ -8,13 +8,13 @@
 # Built in, not listed here: "normal" (Normal (white)) and "off" (Lights off).
 
 # Buttons on the status widget (at most 8) and the Favorites tab.
-favorites: [normal, christmas_chase, candy_cane_chase, christmas_twinkle, christmas_meteor, christmas_flash, candy_cane_twinkle, "off"]
+favorites: [normal, candy_cane_chase, blue_white_chase, color_changing_bulbs, multicolor_chase, icy_twinkle, multicolor_shuffle, "off"]
 
 # Holiday calendar: tonight's look (the "Holiday look tonight" sensor) comes from the matching
 # entry; looks take turns night by night. Dates are MM-DD, or easter / thanksgiving (US) with an
 # offset in days (thanksgiving-3 = the Monday before). A range may wrap the new year.
 calendar:
-  - {name: Christmas, from: "11-28", to: "12-26", looks: [christmas_chase, candy_cane_chase, christmas_twinkle, christmas_meteor, christmas_flash, candy_cane_twinkle, christmas_waves, christmas_light_show, christmas_glitter, candy_cane_meteor]}
+  - {name: Christmas, from: "11-28", to: "12-26", looks: [candy_cane_chase, blue_white_chase, color_changing_bulbs, multicolor_chase, icy_twinkle, multicolor_twinkle, gold_white_chase, candy_cane_twinkle, multicolor_shuffle, winter_shuffle, classic_bulbs, christmas_twinkle]}
   - {name: New Year, from: "12-27", to: "01-01", looks: [new_years, light_show, rainbow_meteor]}
   - {name: Valentine's, from: "02-07", to: "02-14", looks: [valentines, pink_breathe]}
   - {name: St. Patrick's, from: "03-14", to: "03-17", looks: [st_patricks]}
@@ -58,6 +58,19 @@ looks:
   - {id: autumn, name: "Autumn", group: "Holidays", icon: "mdi:leaf-maple", effect: static, colors: [[255, 90, 0], [255, 200, 0], [255, 0, 0]], block: 4, swatch: ["rgb(255,90,0)", "rgb(255,200,0)", "rgb(255,0,0)"]}
   - {id: pale_pink, name: "Pale pink", group: "Holidays", icon: "mdi:crown", effect: static, colors: [[255, 130, 180]], block: 1, swatch: ["rgb(255,130,180)"]}
   - {id: pastel, name: "Pastel", group: "Holidays", icon: "mdi:ice-cream", effect: static, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255], [255, 230, 120]], block: 3, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)", "rgb(255,230,120)"]}
+  # Multicolor & winter
+  - {id: color_changing_bulbs, name: "Color-changing bulbs", group: "Multicolor & winter", icon: "mdi:palette-swatch-variant", effect: cycle, colors: [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]], block: 1, swatch: ["rgb(255,0,0)", "rgb(0,170,0)", "rgb(0,60,255)", "rgb(255,90,0)", "rgb(255,190,0)"]}
+  - {id: multicolor_chase, name: "Multicolor chase", group: "Multicolor & winter", icon: "mdi:led-strip-variant", effect: chase, colors: [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]], block: 1, speed: 0.6, swatch: ["rgb(255,0,0)", "rgb(0,170,0)", "rgb(0,60,255)", "rgb(255,90,0)", "rgb(255,190,0)"]}
+  - {id: multicolor_twinkle, name: "Multicolor twinkle", group: "Multicolor & winter", icon: "mdi:shimmer", effect: twinkle, colors: [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]], block: 1, swatch: ["rgb(255,0,0)", "rgb(0,170,0)", "rgb(0,60,255)", "rgb(255,90,0)", "rgb(255,190,0)"]}
+  - {id: multicolor_shuffle, name: "Multicolor shuffle", group: "Multicolor & winter", icon: "mdi:shuffle-variant", effect: shuffle, colors: [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]], block: 1, swatch: ["rgb(255,0,0)", "rgb(0,170,0)", "rgb(0,60,255)", "rgb(255,90,0)", "rgb(255,190,0)"]}
+  - {id: multicolor_flash, name: "Multicolor flash", group: "Multicolor & winter", icon: "mdi:lightbulb-group", effect: marquee, colors: [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]], block: 1, speed: 0.75, swatch: ["rgb(255,0,0)", "rgb(0,170,0)", "rgb(0,60,255)", "rgb(255,90,0)", "rgb(255,190,0)"]}
+  - {id: classic_bulbs, name: "Classic bulbs", group: "Multicolor & winter", icon: "mdi:string-lights", effect: static, colors: [[255, 0, 0], [0, 170, 0], [0, 60, 255], [255, 90, 0], [255, 190, 0]], block: 1, swatch: ["rgb(255,0,0)", "rgb(0,170,0)", "rgb(0,60,255)", "rgb(255,90,0)", "rgb(255,190,0)"]}
+  - {id: blue_white_chase, name: "Blue & white chase", group: "Multicolor & winter", icon: "mdi:snowflake", effect: chase, colors: [[0, 60, 255], "white"], block: 2, swatch: ["rgb(0,60,255)", "#fff4e6"]}
+  - {id: blue_white_flash, name: "Blue & white flash", group: "Multicolor & winter", icon: "mdi:snowflake-variant", effect: marquee, colors: [[0, 60, 255], "white"], block: 2, speed: 0.75, swatch: ["rgb(0,60,255)", "#fff4e6"]}
+  - {id: icy_twinkle, name: "Icy twinkle", group: "Multicolor & winter", icon: "mdi:weather-snowy", effect: twinkle, colors: [[0, 80, 255], [110, 200, 255], "white"], block: 1, swatch: ["rgb(0,80,255)", "rgb(110,200,255)", "#fff4e6"]}
+  - {id: winter_shuffle, name: "Winter shuffle", group: "Multicolor & winter", icon: "mdi:snowflake-melt", effect: shuffle, colors: [[0, 60, 255], [110, 200, 255], [130, 60, 255], "white"], block: 1, swatch: ["rgb(0,60,255)", "rgb(110,200,255)", "rgb(130,60,255)", "#fff4e6"]}
+  - {id: gold_white_chase, name: "Gold & white chase", group: "Multicolor & winter", icon: "mdi:star-four-points", effect: chase, colors: [[255, 150, 0], "white"], block: 2, swatch: ["rgb(255,150,0)", "#fff4e6"]}
+  - {id: pastel_bulbs, name: "Pastel bulbs", group: "Multicolor & winter", icon: "mdi:candy", effect: cycle, colors: [[255, 150, 190], [120, 255, 170], [120, 180, 255], [190, 140, 255], [255, 230, 120]], block: 1, swatch: ["rgb(255,150,190)", "rgb(120,255,170)", "rgb(120,180,255)", "rgb(190,140,255)", "rgb(255,230,120)"]}
   # Christmas effects
   - {id: christmas_meteor, name: "Christmas meteor", group: "Christmas effects", icon: "mdi:meteor", effect: meteor, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
   - {id: christmas_flash, name: "Christmas flash", group: "Christmas effects", icon: "mdi:string-lights", effect: marquee, colors: [[255, 0, 0], [0, 160, 0]], block: 3, swatch: ["rgb(255,0,0)", "rgb(0,160,0)"]}
