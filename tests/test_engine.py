@@ -251,3 +251,14 @@ def test_http_stars_white_brightness(tmp_path):
         assert post("/brightness?value=25") == "Brightness 25%."
     finally:
         srv.shutdown()
+
+
+def test_offline_light_is_not_reported_as_white(monkeypatch):
+    e = engine()
+    looks = fx.Looks(LOOKS)
+    assert fx.current_look_name(e, looks, None) == "Not answering"
+    assert fx.current_look_name(e, looks, True) == "Normal (white)"
+    assert fx.current_look_name(e, looks, False) == "Lights off"
+    monkeypatch.setattr(fx, "query_power", lambda host, timeout=1.5: None)
+    w = fx.Widget(e, looks)
+    assert w.frame()["look"] == "Not answering"

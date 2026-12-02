@@ -987,15 +987,25 @@ class Engine:
 
 # ----------------------------------------------------------------------------- MQTT
 
-def current_look_name(engine, looks, power=None):
-    """The Look picker's state: the running look's name, Custom, Normal (white) or Lights off."""
+NO_ANSWER = "Not answering"
+_ASK = object()
+
+
+def current_look_name(engine, looks, power=_ASK):
+    """The running look's name, Custom, Normal (white), Lights off, or Not answering when idle and
+    the light gives no reply (power None)."""
     cmd = engine.cmd
     if cmd:
         look = looks.find(cmd.get("name"))
         return look["name"] if look and look["id"] != "off" else "Custom"
+    if power is _ASK:
+        for _ in range(3):
+            power = query_power(engine.host, timeout=0.8)
+            if power is not None:
+                break
     if power is None:
-        power = query_power(engine.host)
-    return "Lights off" if power is False else "Normal (white)"
+        return NO_ANSWER
+    return "Normal (white)" if power else "Lights off"
 
 
 def start_look(engine, looks, look, manual=True):
@@ -1046,16 +1056,18 @@ def start_mqtt(engine, args, looks, state=None):
     client.will_set(base + "/status", "offline", retain=True)
     restore = {"pending": False}
 
-    def publish_look(power=None):
+    def publish_look(power=_ASK):
         try:
-            client.publish(base + "/look", current_look_name(engine, looks, power), retain=True)
+            name = current_look_name(engine, looks, power)
+            if name != NO_ANSWER:  # not a choice in the select: leave its last state
+                client.publish(base + "/look", name, retain=True)
         except Exception:
             log.exception("publish look")
 
     def publish_state(cmd):
         client.publish(base + "/state", json.dumps(cmd), retain=True)
         # Right after a stop the strip is still on (Home Assistant's white look takes over).
-        threading.Thread(target=publish_look, args=(True if not engine.cmd else None,), daemon=True).start()
+        threading.Thread(target=publish_look, args=(True if not engine.cmd else _ASK,), daemon=True).start()
 
     engine.on_state = publish_state
 
