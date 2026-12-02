@@ -29,8 +29,11 @@ zones). The light fades between frames, so motion looks smooth.
   and static patterns.
 - **70 ready-made looks** in one file, [`looks.yaml`](looks.yaml): candy cane, classic multicolor bulbs,
   blue & white, Halloween, 4th of July, pastels, sports colors and more. Add your own in a line of YAML.
-- **Holiday calendar**: tonight's look comes from the calendar (Christmas looks take turns night by
-  night; Easter and Thanksgiving dates are worked out each year).
+- **Holiday calendar**: tonight's look is drawn from the holiday's looks, weighted toward the ones you
+  star and pick most, never the same two nights running (Easter and Thanksgiving dates are worked out
+  each year).
+- **Favorites that learn**: star looks on the web page; the most-picked looks join them automatically.
+- **One-tap White** with warmth (kelvin) and brightness sliders; brightness also dims a running effect.
 - **Dark zones** stay dark in every effect.
 - **Crossfade** between looks, including from whatever the light was showing before.
 - **Home Assistant** through MQTT discovery: a Look select, brightness, tonight's holiday look,
@@ -118,8 +121,19 @@ looks:
 | `brightness` | 1-100; otherwise the Brightness setting |
 | `group`, `icon`, `swatch` | Where and how the look shows on the web page |
 
-The same file holds the `favorites` (widget buttons) and the holiday `calendar`. Restart the
-container after editing it.
+The same file holds the default `favorites` and the holiday `calendar`. Restart the container after
+editing it.
+
+### Favorites and the holiday draw
+
+Star a look on the web page (the ☆ in its corner) and it goes to the top of **Favorites**. Every look
+someone picks by hand (web page, Look select, dashboard widget, or a Home Assistant button that sends
+`src: tap`) gets +1. Looks picked twice or more join Favorites after the starred ones, then the
+`favorites:` from looks.yaml fill the rest (up to 8).
+
+On holiday nights each of the holiday's looks gets tickets: 1, +1 per pick (up to +10), and +5 if
+starred. Tonight's look is drawn once a day and kept, and it's never the same as either of the last
+two nights when there's a choice.
 
 ## Home Assistant
 
@@ -150,6 +164,7 @@ command-line flag (`python eave_fx.py --help`).
 | `FX_HTTP_PORT` | `8787` | Web page and widget (0 = off) |
 | `FX_HTTP_ACTION_HOSTS` | anyone | IPs allowed to press look buttons, e.g. your reverse proxy |
 | `FX_PUBLIC_URL` | | Link to the web page, shown in Home Assistant and the widget |
+| `FX_STATE` | `/data/state.json` | Stars, pick counts and recent holiday nights (the compose file keeps `/data` in a volume) |
 
 ## MQTT
 
@@ -157,6 +172,8 @@ command-line flag (`python eave_fx.py --help`).
 |---|---|
 | `set` | A command: `{"effect": "twinkle", "colors": [[255,0,0], "white"], "brightness": 60, "speed": 1, "block": 3, "dark": [22,30]}`, or `{"effect": "stop"}` |
 | `look/set` | A look's name or id |
+| `white/set` | `{"kelvin": 2700, "brightness": 80}` |
+| `holiday/start` | Start tonight's holiday look (for a sunset automation; not counted as a pick) |
 | `brightness/set` | 1-100 |
 | `overlay` | `{"zones": [0,1,2], "color": "white", "brightness": 100, "seconds": 300}` or `{"clear": true}` |
 | `state`, `look`, `brightness`, `holiday`, `status` | Retained state (`status` is the last will) |
@@ -171,6 +188,9 @@ command-line flag (`python eave_fx.py --help`).
 | `GET /frame.json` | The colors on the strip right now |
 | `GET /looks.json` | Looks by group, favorites, tonight's holiday look |
 | `POST /looks/<id>` | Start a look (also `/actions/<id>`) |
+| `POST /stars/<id>` | Star or unstar a look |
+| `POST /white?kelvin=2700&brightness=80` | Plain white |
+| `POST /brightness?value=60` | Brightness of whatever is on |
 | `GET /healthz` | Health check |
 
 ## Security

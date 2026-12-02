@@ -48,12 +48,17 @@ automation:
       - trigger: sun
         event: sunset
     actions:
-      - action: select.select_option
-        target: { entity_id: select.eave_effects_engine_look }
-        data:
-          option: >-
-            {% set tonight = states('sensor.eave_effects_engine_holiday_look_tonight') %}
-            {{ tonight if tonight not in ['None', 'unknown', 'unavailable'] else 'Normal (white)' }}
+      - if:
+          - condition: template
+            value_template: "{{ states('sensor.eave_effects_engine_holiday_look_tonight') not in ['None', 'unknown', 'unavailable'] }}"
+        then:
+          # The engine starts tonight's look itself (weighted by stars and picks; not counted as a pick).
+          - action: mqtt.publish
+            data: { topic: eaves/fx/holiday/start, payload: "" }
+        else:
+          - action: select.select_option
+            target: { entity_id: select.eave_effects_engine_look }
+            data: { option: Normal (white) }
 
   - alias: Eaves off at sunrise
     triggers:
@@ -64,6 +69,11 @@ automation:
         target: { entity_id: select.eave_effects_engine_look }
         data: { option: Lights off }
 ```
+
+## White, and counting your buttons
+
+`eaves/fx/white/set` takes `{"kelvin": 2700, "brightness": 80}`. Looks you start from your own
+buttons count toward favorites when the command carries `"src": "tap"` (in `eaves/fx/set`).
 
 ## A welcome light (overlay)
 
@@ -91,6 +101,8 @@ topic eaves/fx/request
 {"script": "eave_fx", "variables": {"effect": "chase", "colors": [[255,0,0],"white"], "block": 2, "name": "Candy cane chase"}}
 {"script": "eave_restore"}      // Normal (white)
 {"script": "off"}               // Lights off
+{"script": "eave_white", "variables": {"kelvin": 4000, "brightness": 60}}   // White button / warmth slider
+{"script": "brightness", "variables": {"value": 40}}                         // brightness slider
 ```
 
 and your automation decides what to do with it. A minimal version:
