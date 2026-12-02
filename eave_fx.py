@@ -1379,14 +1379,16 @@ class Widget:
         return 200, f"Brightness {int(float(value))}%."
 
     def looks_json(self):
+        # The page has White and Off buttons up top, so the built-in looks don't get a tab or tiles.
         groups = []
-        for l in self.looks.all:
+        for l in self.looks.looks:
             if not groups or groups[-1]["name"] != l.get("group"):
                 groups.append({"name": l.get("group") or "Looks", "looks": []})
             groups[-1]["looks"].append({k: l[k] for k in ("id", "name", "icon", "effect", "swatch", "confirm")
                                         if k in l})
         holiday, tonight = self.state.tonight(self.looks)
-        return {"favorites": [l["id"] for l in self.favorites()], "groups": groups,
+        favs = [x for x in self.state.favorites(self.looks, limit=12) if x not in ("normal", "off")][:8]
+        return {"favorites": favs, "groups": groups,
                 "stars": list(self.state.data["stars"]), "picks": dict(self.state.data["picks"]),
                 "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None}
 
@@ -1411,10 +1413,11 @@ h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px}
 .house{margin:14px 0 12px;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:16px 14px 12px;position:relative}
 .house::before{content:"";position:absolute;left:14px;right:14px;top:31px;height:2px;background:#202833;border-radius:2px}
 canvas{display:block;width:100%;height:32px;position:relative}
-.controls{display:grid;grid-template-columns:auto 1fr 1fr;gap:12px 18px;align-items:center;margin:0 0 14px}
+.controls{display:grid;grid-template-columns:auto auto 1fr 1fr;gap:12px 18px;align-items:center;margin:0 0 14px}
 .white{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:12px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
 .white .mdi{font-size:20px;color:#ffd9a0}
 .white.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.white.off .mdi{color:var(--muted)}
 .slider{display:flex;flex-direction:column;gap:4px;min-width:0}
 .slider label{display:flex;justify-content:space-between;font-size:13px;color:var(--muted)}
 .slider label b{color:var(--text);font-weight:600}
@@ -1444,7 +1447,7 @@ main{padding-top:18px;padding-bottom:40px}
 .hint{color:var(--muted);font-size:13px;margin:14px 0 0}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006}
 .toast.show{opacity:1}
-@media (max-width:620px){.controls{grid-template-columns:1fr 1fr}.white{grid-column:1/-1;justify-content:center}}
+@media (max-width:620px){.controls{grid-template-columns:1fr 1fr}.white{justify-content:center}}
 @media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}.top{flex-direction:column;gap:2px}}
 </style></head><body>
 <header><div class="wrap">
@@ -1452,6 +1455,7 @@ main{padding-top:18px;padding-bottom:40px}
   <div class="house"><canvas id="strip" aria-label="Live view of the lights"></canvas></div>
   <div class="controls">
     <button class="white" id="white" title="Plain white at the warmth and brightness below"><i class="mdi mdi-white-balance-sunny"></i>White</button>
+    <button class="white off" id="off" title="Turn the lights off"><i class="mdi mdi-power"></i>Off</button>
     <div class="slider"><label for="kelvin">Warmth <b id="kv">2700 K</b></label><input id="kelvin" type="range" min="2200" max="6500" step="100" value="2700"></div>
     <div class="slider"><label for="bright">Brightness <b id="bv">80%</b></label><input id="bright" type="range" min="1" max="100" step="1" value="80"></div>
   </div>
@@ -1505,6 +1509,7 @@ function showK(){$("kv").textContent=$("kelvin").value+" K"} function showB(){$(
 $("kelvin").oninput=()=>{dragging="k";showK()};$("bright").oninput=()=>{dragging="b";showB()};
 $("kelvin").onchange=async()=>{dragging=null;try{toast((await post("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)).message)}catch(e){toast(e.message)}};
 $("bright").onchange=async()=>{dragging=null;try{toast((await post("brightness?value="+$("bright").value)).message)}catch(e){toast(e.message)}};
+$("off").onclick=async()=>{try{toast((await post("looks/off")).message)}catch(e){toast(e.message)}};
 $("white").onclick=async()=>{try{toast((await post("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)).message)}catch(e){toast(e.message)}};
 function draw(f){
   const c=$("strip"),dpr=window.devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
@@ -1517,7 +1522,7 @@ async function poll(){
     version=version||f.v;draw(f);
     const was=current;current=f.look;const now=$("now");now.replaceChildren();const b=document.createElement("b");b.textContent=f.look;
     now.append(b,(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
-    $("white").classList.toggle("on",f.look==="Normal (white)");
+    $("white").classList.toggle("on",f.look==="Normal (white)");$("off").classList.toggle("on",f.look==="Lights off");
     if(dragging!=="k"&&f.kelvin&&document.activeElement!==$("kelvin")){$("kelvin").value=f.kelvin;showK()}
     if(dragging!=="b"&&f.brightness&&document.activeElement!==$("bright")){$("bright").value=f.brightness;showB()}
     if(data&&was!==current)grid()}catch(e){$("now").textContent="Engine not answering"}

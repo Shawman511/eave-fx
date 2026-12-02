@@ -129,7 +129,7 @@ def test_http_endpoints():
         base = "http://127.0.0.1:18799"
         assert b"<title>Eave lights</title>" in urllib.request.urlopen(base + "/").read()
         groups = json.loads(urllib.request.urlopen(base + "/looks.json").read())["groups"]
-        assert sum(len(g["looks"]) for g in groups) == len(looks.all)
+        assert sum(len(g["looks"]) for g in groups) == len(looks.looks)  # built-ins are buttons, not tiles
         req = urllib.request.Request(base + "/looks/candy_cane_chase", method="POST")
         assert json.loads(urllib.request.urlopen(req).read())["message"].startswith("Started")
         widget = json.loads(urllib.request.urlopen(base + "/dashboard.json").read())
@@ -244,6 +244,7 @@ def test_http_stars_white_brightness(tmp_path):
         assert "added to favorites" in post("/stars/flame")
         data = json.loads(urllib.request.urlopen(base + "/looks.json").read())
         assert data["stars"] == ["flame"] and data["favorites"][0] == "flame"
+        assert "normal" not in data["favorites"] and "off" not in data["favorites"]
         assert post("/white?kelvin=5000&brightness=55") == "White, 5000 K."
         frame = json.loads(urllib.request.urlopen(base + "/frame.json").read())
         assert frame["kelvin"] == 5000 and frame["brightness"] == 55 and frame["look"] == "Normal (white)"
