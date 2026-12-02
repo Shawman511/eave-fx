@@ -1133,7 +1133,7 @@ class Widget:
             frame = view or []
             if frame and self.power() is False:
                 frame = [(0.0, 0.0, 0.0, 3500)] * len(frame)
-        return {"zones": [hsvk_hex(*z) for z in frame], "dark": sorted(e.dark or e.default_dark),
+        return {"v": PAGE_VERSION, "zones": [hsvk_hex(*z) for z in frame], "dark": sorted(e.dark or e.default_dark),
                 "look": e.label(cmd) if cmd else current_look_name(e, self.looks, self.power()),
                 "effect": cmd.get("effect") if cmd else None, "fps": round(fps, 1) if fps else None}
 
@@ -1196,7 +1196,7 @@ main{padding-top:18px;padding-bottom:40px}
 <div class="toast" id="toast" role="status"></div>
 <script>
 const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves"};
-let data=null,tab=null,current="";
+let data=null,tab=null,current="",version=null;
 const $=id=>document.getElementById(id);
 function toast(t){const el=$("toast");el.textContent=t;el.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove("show"),2500)}
 function names(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
@@ -1232,7 +1232,9 @@ function draw(f){
   f.zones.forEach((col,i)=>{if(col==="#000000")return;x.shadowColor=col;x.shadowBlur=10;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()});
 }
 async function poll(){
-  try{const f=await (await fetch("frame.json",{cache:"no-store"})).json();draw(f);
+  try{const f=await (await fetch("frame.json",{cache:"no-store"})).json();
+    if(version&&f.v&&f.v!==version){location.reload();return}  // the engine was updated: get the new page
+    version=version||f.v;draw(f);
     const was=current;current=f.look;const now=$("now");now.replaceChildren();const b=document.createElement("b");b.textContent=f.look;
     now.append(b,(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
     if(data&&was!==current)grid()}catch(e){$("now").textContent="Engine not answering"}
@@ -1242,6 +1244,10 @@ window.addEventListener("hashchange",()=>{const h=decodeURIComponent(location.ha
 (async()=>{data=await (await fetch("looks.json")).json();tabs();grid();poll()})();
 </script></body></html>
 """
+
+
+# Changes whenever the page changes; open pages compare it and reload themselves after an update.
+PAGE_VERSION = __import__("hashlib").sha256(PAGE.encode("utf-8")).hexdigest()[:10]
 
 
 def start_http(widget, port, action_hosts):
