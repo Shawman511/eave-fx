@@ -187,7 +187,89 @@ def effects_png():
     print("wrote", path, img.size)
 
 
+# --------------------------------------------------------------------------- GitHub social preview
+def social_png(look_id="color_changing_bulbs", seconds=2.0):
+    """1280x640 share card: name and tagline over the night sky, the lit house below."""
+    SW, SH, s = 1280, 640, 1.3
+    ox, oy = SW / 2 - 480 * s, 262 - 105 * s  # roof peak centred at y=262
+
+    def P(x, y):
+        return (ox + x * s, oy + y * s)
+
+    img = Image.new("RGB", (SW, SH))
+    px = img.load()
+    for y in range(SH):
+        t = y / SH
+        c = (int(7 + 12 * t), int(10 + 16 * t), int(24 + 22 * t))
+        for x in range(SW):
+            px[x, y] = c
+    d = ImageDraw.Draw(img)
+    rnd = random.Random(11)
+    for _ in range(140):
+        x, y = rnd.randrange(SW), rnd.randrange(300)
+        v = rnd.randint(80, 210)
+        r = 1 if rnd.random() < 0.85 else 1.6
+        d.ellipse((x - r / 2, y - r / 2, x + r / 2, y + r / 2), fill=(v, v, min(255, v + 25)))
+    d.ellipse((1106, 54, 1166, 114), fill=(232, 226, 205))  # moon
+    d.ellipse((1124, 48, 1184, 108), fill=(8, 12, 27))  # sky colour at that height
+    house = (22, 27, 38)
+    d.polygon([P(110, 207), P(330, 207), P(480, 107), P(630, 207), P(850, 207), P(850, 330), P(110, 330)], fill=house)
+    d.line([P(104, 209), P(330, 209), P(480, 109), P(630, 209), P(856, 209)], fill=(44, 52, 68), width=4)
+    for x0 in (170, 260, 690, 780):
+        a, b = P(x0, 238), P(x0 + 46, 280)
+        d.rounded_rectangle((*a, *b), 5, fill=(78, 58, 28))
+        d.line([P(x0 + 23, 240), P(x0 + 23, 278)], fill=house, width=3)
+    d.rounded_rectangle((*P(454, 252), *P(506, 330)), 7, fill=(34, 28, 24))
+    ground = P(0, 330)[1]
+    d.rectangle((0, ground, SW, SH), fill=(10, 14, 12))
+    d.rectangle((0, ground, SW, ground + 5), fill=(22, 28, 26))
+
+    looks = fx.Looks(os.path.join(os.path.dirname(HERE), "looks.yaml"))
+    look = looks.find(look_id)
+    cmd = {k: look[k] for k in ("effect", "colors", "block", "speed") if k in look}
+    cmd["brightness"] = 95
+    eff = fx.EFFECTS[cmd["effect"]](ZONES, cmd)
+    fr = None
+    for n in range(int(seconds * FPS)):
+        fr = eff.frame(n / FPS, 1 / FPS)
+    pts = [P(x, y) for x, y in roofline()]
+    glow = Image.new("RGB", (SW, SH))
+    gd = ImageDraw.Draw(glow)
+    bulbs = Image.new("RGBA", (SW, SH), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bulbs)
+    for i, ((x, y), z) in enumerate(zip(pts, fr)):
+        if i in DARK:
+            bd.ellipse((x - 3, y - 3, x + 3, y + 3), fill=(48, 54, 64, 255))
+            continue
+        c = rgb(z)
+        gd.ellipse((x - 13, y - 13, x + 13, y + 13), fill=c)
+        bd.ellipse((x - 4.2, y - 4.2, x + 4.2, y + 4.2), fill=c + (255,))
+    glow = glow.filter(ImageFilter.GaussianBlur(12)).point(lambda v: v * 8 // 10)
+    img = ImageChops.add(img, glow)
+    img.paste(bulbs, (0, 0), bulbs)
+
+    d = ImageDraw.Draw(img)
+    d.text((72, 52), "eave-fx", font=font(92, True), fill=(240, 243, 247))
+    d.text((76, 162), "Smooth, local light effects for LIFX", font=font(31), fill=(178, 188, 204))
+    d.text((76, 200), "permanent outdoor lights", font=font(31), fill=(178, 188, 204))
+    chips = ["19 effects", "70 looks", "Home Assistant", "MQTT", "Docker", "MIT"]
+    cf, x, y = font(22, True), 0, SH - 62
+    widths = [d.textlength(c, font=cf) + 36 for c in chips]
+    x = (SW - (sum(widths) + 14 * (len(chips) - 1))) / 2
+    for c, w in zip(chips, widths):
+        d.rounded_rectangle((x, y, x + w, y + 40), 20, fill=(24, 31, 43), outline=(52, 62, 80), width=2)
+        d.text((x + w / 2, y + 20), c, font=cf, fill=(214, 221, 232), anchor="mm")
+        x += w + 14
+    path = os.path.join(OUT, "social-preview.png")
+    img.save(path, optimize=True)
+    print("wrote", path, img.size, os.path.getsize(path) // 1024, "KB")
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
+    if sys.argv[1:] == ["social"]:
+        social_png()
+        sys.exit()
     effects_png()
     demo_gif()
+    social_png()
