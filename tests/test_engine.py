@@ -262,3 +262,56 @@ def test_offline_light_is_not_reported_as_white(monkeypatch):
     monkeypatch.setattr(fx, "query_power", lambda host, timeout=1.5: None)
     w = fx.Widget(e, looks)
     assert w.frame()["look"] == "Not answering"
+
+
+# --------------------------------------------------------------------- custom looks
+
+def test_custom_look_is_checked():
+    looks = fx.Looks(LOOKS)
+    look = fx.custom_look({"effect": "wave", "colors": ["#00a0ff", "white", 2700, [255, 0, 0]], "speed": -2,
+                           "block": 4, "base": "candy_cane_waves"}, looks)
+    assert look["colors"] == [[0, 160, 255], "white", 2700, [255, 0, 0]]
+    assert look["speed"] == -2 and look["block"] == 4 and look["name"] == "Candy cane waves (custom)"
+    assert fx.custom_look({"effect": "rainbow"})["name"] == "Custom rainbow"
+    for bad in ({"effect": "nope"}, {"effect": "chase", "colors": ["red"]}, {"effect": "chase", "colors": ["#fff"]},
+                {"effect": "chase", "colors": ["#ff0000"] * 9}, "chase"):
+        with pytest.raises(ValueError):
+            fx.custom_look(bad, looks)
+    assert fx.custom_look({"effect": "chase", "speed": 99, "block": 0})["speed"] == 5.0
+    assert all(e["id"] in fx.EFFECTS for e in fx.EFFECT_INFO)
+
+
+def test_http_custom_direct_and_homeassistant(tmp_path):
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    looks = fx.Looks(LOOKS)
+    picked = []
+    e.on_pick = lambda cmd: picked.append(cmd["name"])
+    srv = fx.start_http(fx.Widget(e, looks, state=fx.State(str(tmp_path / "s.json"))), 18796, set())
+    try:
+        base = "http://127.0.0.1:18796"
+
+        def custom(body):
+            req = urllib.request.Request(base + "/custom", data=json.dumps(body).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
+            return json.loads(urllib.request.urlopen(req).read())["message"]
+        assert custom({"effect": "chase", "colors": ["#00a0ff", "white"], "speed": 1.5, "block": 2,
+                       "base": "candy_cane_chase"}) == "Started Candy cane chase (custom)."
+        assert e.cmd["effect"] == "chase" and e.cmd["colors"] == [[0, 160, 255], "white"] and e.cmd["block"] == 2
+        assert picked == [], "a custom look isn't a pick of the look it started from"
+        frame = json.loads(urllib.request.urlopen(base + "/frame.json").read())
+        assert frame["look"] == "Candy cane chase (custom)"
+        data = json.loads(urllib.request.urlopen(base + "/looks.json").read())
+        assert data["effects"] and any("colors" in l for g in data["groups"] for l in g["looks"])
+        with pytest.raises(urllib.error.HTTPError) as err:
+            custom({"effect": "chase", "colors": ["blue"]})
+        assert err.value.code == 400
+
+        e.mode = "homeassistant"
+        asked = []
+        e.request = lambda payload: asked.append(payload) or True
+        custom({"effect": "twinkle", "colors": ["#ff0000"], "speed": 1})
+        assert asked == [{"script": "eave_fx", "variables": {"effect": "twinkle", "colors": [[255, 0, 0]], "block": 3,
+                                                             "speed": 1.0, "name": "Custom twinkle"}}]
+    finally:
+        srv.shutdown()

@@ -33,6 +33,7 @@ HTTP (FX_HTTP_PORT, default 8787):
   GET  /dashboard.json      status widget: current look, frame rate, strip power, recent looks
   GET  /frame.json, /looks.json   what the page polls
   POST /looks/<id>, /actions/<id>  start a look (only from FX_HTTP_ACTION_HOSTS, if set)
+  POST /custom              start any movement with your own colors (JSON: effect, colors, speed, block, base)
   POST /stars/<id>          star / unstar a look
   POST /white?kelvin=2700&brightness=80, /brightness?value=60
   GET  /healthz
@@ -1021,6 +1022,54 @@ def start_look(engine, looks, look, manual=True):
     return True
 
 
+# Movements for the custom look editor: label, and whether the movement uses your colors.
+EFFECT_INFO = [
+    {"id": "static", "name": "Still", "colors": True}, {"id": "chase", "name": "Chase", "colors": True},
+    {"id": "twinkle", "name": "Twinkle", "colors": True}, {"id": "glitter", "name": "Glitter chase", "colors": True},
+    {"id": "fade", "name": "Fade", "colors": True}, {"id": "breathe", "name": "Breathe", "colors": True},
+    {"id": "wave", "name": "Waves", "colors": True}, {"id": "marquee", "name": "Flash", "colors": True},
+    {"id": "wipe", "name": "Wipe", "colors": True}, {"id": "scanner", "name": "Scanner", "colors": True},
+    {"id": "meteor", "name": "Meteor", "colors": True}, {"id": "ripple", "name": "Ripple", "colors": True},
+    {"id": "show", "name": "Light show", "colors": True}, {"id": "cycle", "name": "Color-changing bulbs", "colors": True},
+    {"id": "shuffle", "name": "Shuffle", "colors": True}, {"id": "flicker", "name": "Candle flicker", "colors": True},
+    {"id": "flame", "name": "Flame", "colors": False}, {"id": "rainbow", "name": "Rainbow", "colors": False},
+]
+MAX_CUSTOM_COLORS = 8
+
+
+def custom_look(body, looks=None):
+    """Check a custom look from the web page and turn it into a look the engine (or Home Assistant)
+    can start. Raises ValueError with a readable message."""
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
+    effect = str(body.get("effect") or "").lower()
+    if effect not in EFFECTS:
+        raise ValueError(f"unknown movement {effect!r}")
+    colors = []
+    for c in body.get("colors") or []:
+        if isinstance(c, str) and c.lower() == "white":
+            colors.append("white")
+        elif isinstance(c, (int, float)) and not isinstance(c, bool):
+            colors.append(max(1500, min(9000, int(c))))
+        elif isinstance(c, str) and len(c) == 7 and c[0] == "#":
+            colors.append([int(c[i:i + 2], 16) for i in (1, 3, 5)])
+        elif isinstance(c, list) and len(c) == 3:
+            colors.append([max(0, min(255, int(v))) for v in c])
+        else:
+            raise ValueError(f"bad color {c!r}")
+    if len(colors) > MAX_CUSTOM_COLORS:
+        raise ValueError(f"at most {MAX_CUSTOM_COLORS} colors")
+    speed = max(-5.0, min(5.0, float(body.get("speed", 1.0))))
+    block = max(1, min(12, int(body.get("block", 3))))
+    base = looks.find(body.get("base")) if looks and body.get("base") else None
+    label = next((e["name"] for e in EFFECT_INFO if e["id"] == effect), effect.title())
+    look = {"id": "custom", "name": f"{base['name']} (custom)" if base else f"Custom {label.lower()}",
+            "effect": effect, "speed": round(speed, 2), "block": block}
+    if colors:
+        look["colors"] = colors
+    return look
+
+
 def set_white(engine, kelvin=None, brightness=None):
     """One-tap white at a color temperature and brightness. Returns False if it couldn't be done."""
     k = max(1500, min(9000, int(float(kelvin or engine.white_k))))
@@ -1390,17 +1439,27 @@ class Widget:
             return 503, "Not connected to Home Assistant, so brightness couldn't be set."
         return 200, f"Brightness {int(float(value))}%."
 
+    def custom(self, body):
+        """Start any movement with your own colors.
+        body: {"effect", "colors": ["#rrggbb" | "white" | kelvin, ...], "speed", "block", "base": look id}"""
+        cmd = custom_look(body, self.looks)
+        if not start_look(self.e, self.looks, cmd, manual=False):
+            return 503, "Not connected to Home Assistant, so the look couldn't be started."
+        log.info("custom look: %s %s", cmd["effect"], cmd.get("colors"))
+        self._power = (0.0, None)
+        return 200, f"Started {cmd['name']}."
+
     def looks_json(self):
         # The page has White and Off buttons up top, so the built-in looks don't get a tab or tiles.
         groups = []
         for l in self.looks.looks:
             if not groups or groups[-1]["name"] != l.get("group"):
                 groups.append({"name": l.get("group") or "Looks", "looks": []})
-            groups[-1]["looks"].append({k: l[k] for k in ("id", "name", "icon", "effect", "swatch", "confirm")
-                                        if k in l})
+            groups[-1]["looks"].append({k: l[k] for k in ("id", "name", "icon", "effect", "swatch", "confirm",
+                                                          "colors", "speed", "block") if k in l})
         holiday, tonight = self.state.tonight(self.looks)
         favs = [x for x in self.state.favorites(self.looks, limit=12) if x not in ("normal", "off")][:8]
-        return {"favorites": favs, "groups": groups,
+        return {"favorites": favs, "groups": groups, "effects": EFFECT_INFO,
                 "stars": list(self.state.data["stars"]), "picks": dict(self.state.data["picks"]),
                 "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None}
 
@@ -1461,6 +1520,39 @@ main{padding-top:18px;padding-bottom:40px}
 .star .mdi{font-size:20px;filter:none}
 .sw{display:flex;width:calc(100% + 20px);height:6px;margin-top:auto}.sw span{flex:1}
 .hint{color:var(--muted);font-size:13px;margin:14px 0 0}
+.tune{position:absolute;top:4px;right:4px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;border-radius:10px;opacity:.55}
+.tune:hover{opacity:1;background:#ffffff10;color:var(--text)}
+.tune .mdi{font-size:19px;filter:none}
+.look .live{right:42px;top:12px}
+.editor{display:grid;gap:22px;max-width:760px}
+.ed-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.ed-head h2{margin:0;font-size:18px;font-weight:650}
+.ed-head span{color:var(--muted);font-size:14px}
+.ed-head button{border:0;background:none;color:var(--accent);font:inherit;font-size:14px;cursor:pointer;padding:0}
+.field>.lbl{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-bottom:8px}
+.field>.lbl b{color:var(--text);font-weight:600}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips button{display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:6px 12px;font:inherit;font-size:14px;cursor:pointer}
+.chips button .mdi{font-size:17px;color:var(--muted)}
+.chips button[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.chips button[aria-pressed=true] .mdi{color:var(--accent)}
+.colors{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.cl{position:relative;width:52px;height:52px;border-radius:14px;border:2px solid #ffffff22;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#0009}
+.cl input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%;border:0;padding:0}
+.cl .x{position:absolute;top:-8px;right:-8px;width:22px;height:22px;border-radius:50%;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:14px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;z-index:1}
+.cl .x:hover{color:var(--text)}
+.add{height:52px;border:1px dashed var(--line);background:none;color:var(--muted);border-radius:14px;padding:0 14px;font:inherit;font-size:14px;cursor:pointer;display:flex;align-items:center;gap:6px}
+.add:hover{color:var(--text);border-color:var(--muted)}
+.add:disabled{opacity:.4;cursor:default}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.check{display:flex;align-items:center;gap:8px;font-size:14px;margin-top:4px;color:var(--muted);cursor:pointer}
+.prev{background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:14px}
+.prev canvas{height:26px}
+.go{justify-self:start;display:flex;align-items:center;gap:8px;border:0;background:var(--accent);color:#fff;border-radius:12px;padding:11px 22px;font:inherit;font-weight:650;cursor:pointer}
+.go .mdi{font-size:20px}
+.muted{color:var(--muted);font-size:13px;margin:8px 0 0}
+#speed{background:linear-gradient(90deg,#2a2f38,var(--accent))}
+@media (max-width:620px){.two{grid-template-columns:1fr}}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006}
 .toast.show{opacity:1}
 @media (max-width:620px){.controls{grid-template-columns:1fr 1fr}.white{justify-content:center}}
@@ -1484,15 +1576,17 @@ const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right
 let data=null,tab=null,current="",version=null,dragging=null;
 const $=id=>document.getElementById(id);
 function toast(t){const el=$("toast");el.textContent=t;el.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove("show"),2500)}
-function names(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
+function names(){return ["Favorites"].concat(data.groups.map(g=>g.name),["Custom"])}
 function pick(n){tab=n;try{localStorage.setItem("fx-tab",n)}catch(e){}history.replaceState(null,"","#"+encodeURIComponent(n));tabs();grid()}
 function tabs(){
   const ns=names();
   if(!tab){const h=decodeURIComponent(location.hash.slice(1));let saved=null;try{saved=localStorage.getItem("fx-tab")}catch(e){}tab=ns.includes(h)?h:ns.includes(saved)?saved:"Favorites"}
   $("tabs").replaceChildren(...ns.map(n=>{const b=document.createElement("button");b.textContent=n;b.setAttribute("role","tab");b.setAttribute("aria-selected",n===tab);b.onclick=()=>pick(n);return b}));
+  const sel=$("tabs").querySelector("[aria-selected=true]");if(sel)sel.scrollIntoView({block:"nearest",inline:"nearest"});
 }
 function mainColor(l){const sw=l.swatch||[];return sw.find(c=>!/^#?f[0-9a-f]{5}$|white/i.test(c))||sw[0]||"var(--accent)"}
 function grid(){
+  if(tab==="Custom"){editor();return}
   const all=data.groups.flatMap(g=>g.looks), stars=new Set(data.stars||[]);
   const list=tab==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):data.groups.find(g=>g.name===tab).looks;
   $("grid").replaceChildren(...list.map(l=>{
@@ -1508,13 +1602,87 @@ function grid(){
     const sw=document.createElement("span");sw.className="sw";(l.swatch||[]).forEach(col=>{const s=document.createElement("span");s.style.background=col;sw.append(s)});
     b.append(ic,nm,sw);
     if(l.id!=="off"&&l.id!=="normal"){const st=document.createElement("button");const on=stars.has(l.id);st.className="star"+(on?" on":"");st.title=on?"Remove from favorites":"Add to favorites";st.setAttribute("aria-label",st.title+": "+l.name);
-      st.innerHTML='<i class="mdi '+(on?"mdi-star":"mdi-star-outline")+'"></i>';st.onclick=e=>{e.stopPropagation();star(l)};b.append(st)}
+      st.innerHTML='<i class="mdi '+(on?"mdi-star":"mdi-star-outline")+'"></i>';st.onclick=e=>{e.stopPropagation();star(l)};b.append(st);
+      const tu=document.createElement("button");tu.className="tune";tu.title="Change the colors";tu.setAttribute("aria-label","Change the colors: "+l.name);
+      tu.innerHTML='<i class="mdi mdi-palette-outline"></i>';tu.onclick=e=>{e.stopPropagation();customize(l)};b.append(tu)}
     if(l.name===current){const lv=document.createElement("span");lv.className="live";lv.textContent="ON";b.append(lv)}
     b.onclick=()=>start(l);b.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();start(l)}};return b}));
   const t=$("tonight");t.replaceChildren();
   if(data.tonight){const i=document.createElement("i");i.className="mdi mdi-calendar-star";t.append(i,data.tonight.holiday+" look tonight: "+data.tonight.look)}
   $("hint").textContent=tab==="Favorites"?"Favorites are the looks you star, then the ones picked most. Starred and often-picked looks also come up more on holiday nights.":"";
 }
+// ---- Custom: any movement with your own colors. Colors are "#rrggbb", "white" (soft white) or a kelvin number.
+const DEFAULT_CUSTOM={effect:"chase",colors:["#ff0000","white"],speed:1,reverse:false,block:3};
+let custom=null;
+function kHex(k){const t=Math.max(1000,Math.min(40000,k))/100;const r=t<=66?255:329.7*Math.pow(t-60,-0.1332),g=t<=66?99.47*Math.log(t)-161.12:288.12*Math.pow(t-60,-0.0755),b=t>=66?255:(t<=19?0:138.52*Math.log(t-10)-305.04);
+  return "#"+[r,g,b].map(v=>Math.max(0,Math.min(255,v|0)).toString(16).padStart(2,"0")).join("")}
+function norm(c){return Array.isArray(c)?"#"+c.map(v=>Math.max(0,Math.min(255,+v|0)).toString(16).padStart(2,"0")).join(""):c}
+function hexOf(c){return c==="white"?"#fff4e6":typeof c==="number"?kHex(c):c}
+function fresh(){return JSON.parse(JSON.stringify(DEFAULT_CUSTOM))}
+function saveCustom(){try{localStorage.setItem("fx-custom",JSON.stringify(custom))}catch(e){}}
+function loadCustom(){if(custom)return;try{custom=JSON.parse(localStorage.getItem("fx-custom"))}catch(e){}if(!custom||!custom.effect||!Array.isArray(custom.colors))custom=fresh()}
+function info(id){return (data.effects||[]).find(e=>e.id===id)||{id,name:id,colors:true}}
+function customize(l){
+  const sp=Number(l.speed??1);
+  custom={effect:l.effect==="pattern"?"static":l.effect,colors:(l.colors||[]).map(norm).slice(0,8),speed:Math.abs(sp)||1,reverse:sp<0,block:l.block??3,base:l.id,baseName:l.name};
+  saveCustom();pick("Custom");scrollTo(0,0)}
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+function field(label,value){const f=el("div","field"),l=el("div","lbl");l.append(label);if(value!=null){const b=el("b",null,value);l.append(b)}f.append(l);return f}
+function editor(){
+  loadCustom();$("tonight").replaceChildren();$("hint").textContent="";
+  const c=custom,eff=info(c.effect),redo=()=>{saveCustom();editor()};
+  const ed=el("section","editor");ed.style.gridColumn="1/-1";
+  const hd=el("div","ed-head");hd.append(el("h2",null,"Custom look"));
+  if(c.baseName)hd.append(el("span",null,"Starting from "+c.baseName));
+  const rs=el("button",null,"Start over");rs.onclick=()=>{custom=fresh();redo()};hd.append(rs);
+  const mv=field("Movement"),chips=el("div","chips");
+  (data.effects||[]).forEach(e=>{const b=el("button");b.setAttribute("aria-pressed",e.id===c.effect);const i=el("i","mdi "+(FALLBACK[e.id]||"mdi-palette"));b.append(i,e.name);b.onclick=()=>{c.effect=e.id;redo()};chips.append(b)});
+  mv.append(chips);
+  const cf=field("Colors",c.colors.length+" of 8"),row=el("div","colors");
+  c.colors.forEach((col,i)=>{
+    const t=el("label","cl"),tx=el("span",null,col==="white"?"W":typeof col==="number"?(Math.round(col/100)/10)+"K":"");
+    t.style.background=hexOf(col);t.title=col==="white"?"Soft white (tap to pick a color instead)":typeof col==="number"?col+" K white":"Tap to change";
+    const inp=el("input");inp.type="color";inp.value=hexOf(col);inp.setAttribute("aria-label","Color "+(i+1));
+    inp.oninput=()=>{c.colors[i]=inp.value;t.style.background=inp.value;tx.textContent="";paint()};inp.onchange=redo;
+    t.append(tx,inp);
+    if(c.colors.length>1){const x=el("button","x","×");x.title="Remove this color";x.setAttribute("aria-label","Remove color "+(i+1));x.onclick=e=>{e.preventDefault();c.colors.splice(i,1);redo()};t.append(x)}
+    row.append(t)});
+  const add=(icon,label,val)=>{const b=el("button","add");b.append(el("i","mdi "+icon),label);b.disabled=c.colors.length>=8;b.onclick=()=>{c.colors.push(val());redo()};return b};
+  const PICKS=["#ff0000","#00a0ff","#00c040","#ffb000","#a040ff","#ff4fa0"];
+  row.append(add("mdi-plus","Color",()=>PICKS.find(p=>!c.colors.includes(p))||"#ff0000"),add("mdi-white-balance-sunny","White",()=>"white"));
+  cf.append(row);
+  if(!eff.colors)cf.append(el("p","muted",eff.name+" makes its own colors, so these aren't used."));
+  else if(!c.colors.length)cf.append(el("p","muted","Add at least one color."));
+  const two=el("div","two");
+  const sf=field("Speed",c.speed+"×"),sp=el("input");sp.type="range";sp.id="speed";sp.min="0.25";sp.max="4";sp.step="0.25";sp.value=c.speed;
+  sp.oninput=()=>{c.speed=+sp.value;sf.querySelector("b").textContent=c.speed+"×"};sp.onchange=saveCustom;
+  const rv=el("label","check"),cb=el("input");cb.type="checkbox";cb.checked=!!c.reverse;cb.onchange=()=>{c.reverse=cb.checked;saveCustom()};rv.append(cb,"Run the other way");
+  sf.append(sp,rv);
+  const bf=field("Bulbs per color",String(c.block)),bl=el("input");bl.type="range";bl.id="block";bl.min="1";bl.max="10";bl.step="1";bl.value=c.block;
+  bl.oninput=()=>{c.block=+bl.value;bf.querySelector("b").textContent=c.block;paint()};bl.onchange=saveCustom;bf.append(bl);
+  two.append(sf,bf);
+  const pv=el("div","prev"),cv=el("canvas");cv.id="cprev";cv.setAttribute("aria-label","Preview of the colors along the eaves");pv.append(cv);
+  const go=el("button","go");go.append(el("i","mdi mdi-play"),"Start");go.onclick=startCustom;
+  ed.append(hd,mv,cf,two,pv,go);$("grid").replaceChildren(ed);paint();
+}
+function paint(){
+  const cv=$("cprev");if(!cv)return;const c=custom,eff=info(c.effect),dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
+  cv.width=w*dpr;cv.height=h*dpr;const x=cv.getContext("2d");x.scale(dpr,dpr);const n=120,step=w/n,r=Math.max(1.4,Math.min(4.5,step/2.4));
+  for(let i=0;i<n;i++){let col;
+    if(c.effect==="rainbow")col="hsl("+(i*3)+",100%,55%)";else if(c.effect==="flame")col="hsl("+(5+(i*37%30))+",100%,"+(45+(i*53%20))+"%)";
+    else if(!c.colors.length)col="#333";else col=hexOf(c.colors[Math.floor(i/c.block)%c.colors.length]);
+    x.shadowColor=col;x.shadowBlur=9;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()}
+}
+async function startCustom(){
+  const c=custom,eff=info(c.effect);
+  if(eff.colors&&!c.colors.length){toast("Add a color first");return}
+  const body={effect:c.effect,colors:eff.colors?c.colors:[],speed:c.reverse?-c.speed:c.speed,block:c.block,base:c.base||null};
+  toast("Starting…");
+  try{const r=await fetch("custom",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||("HTTP "+r.status));toast(j.message||"Started")}
+  catch(e){toast(e.message||"Couldn't reach the engine")}
+}
+window.addEventListener("resize",()=>{if(tab==="Custom")paint()});
 async function post(path){const r=await fetch(path,{method:"POST"});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||("HTTP "+r.status));return j}
 async function start(l){
   if(l.confirm&&!confirm(l.confirm))return;
@@ -1545,7 +1713,7 @@ async function poll(){
     $("white").classList.toggle("on",f.look==="Normal (white)");$("off").classList.toggle("on",f.look==="Lights off");
     if(dragging!=="k"&&f.kelvin&&document.activeElement!==$("kelvin")){$("kelvin").value=f.kelvin;showK()}
     if(dragging!=="b"&&f.brightness&&document.activeElement!==$("bright")){$("bright").value=f.brightness;showB()}
-    if(data&&was!==current)grid()}catch(e){$("now").textContent="Engine not answering"}
+    if(data&&was!==current&&tab!=="Custom")grid()}catch(e){$("now").textContent="Engine not answering"}
   setTimeout(poll,document.hidden?3000:250);
 }
 window.addEventListener("hashchange",()=>{const h=decodeURIComponent(location.hash.slice(1));if(data&&names().includes(h)&&h!==tab){tab=h;tabs();grid()}});
@@ -1598,6 +1766,11 @@ def start_http(widget, port, action_hosts):
             try:
                 if path.startswith("/actions/") or path.startswith("/looks/"):
                     code, msg = widget.start(path.split("/", 2)[2])
+                elif path == "/custom":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 8192:
+                        raise ValueError("body too large")
+                    code, msg = widget.custom(json.loads(self.rfile.read(n) or b"{}"))
                 elif path.startswith("/stars/"):
                     code, msg = widget.star(path[len("/stars/"):])
                 elif path == "/white":
