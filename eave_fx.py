@@ -14,7 +14,8 @@ built-in web page, or from any dashboard that reads dashboard.json.
 
 MQTT (base topic FX_TOPIC, default eaves/fx):
   set          JSON command: {"effect": "twinkle", "colors": [[255,150,190], "white", 2700],
-               "brightness": 60, "speed": 1.0, "block": 3, "dark": [22, 30]} or {"effect": "stop"}
+               "brightness": 60, "speed": 1.0, "block": 3, "dark": [22, 30]}, {"effect": "stop"}, or
+               {"effect": "white", "kelvin": 2700, "brightness": 80} (whole-strip white on the white LEDs)
   overlay      hold some zones at one color for a while, on top of the effect:
                {"zones": [0, 1, 2], "color": "white", "brightness": 100, "seconds": 300}, {"clear": true}
   look/set     a look name or id (the Look select in Home Assistant)
@@ -99,6 +100,33 @@ SET_LIGHT_POWER = 117
 def set_light_power(on, duration_ms=1000):
     """SetLightPower: switch the whole light on or off (fades over duration_ms)."""
     return lifx_packet(SET_LIGHT_POWER, struct.pack("<HI", 65535 if on else 0, int(duration_ms)))
+
+
+SET_COLOR = 102
+SET_COLOR_ZONES = 501
+
+
+def set_color(h, s, b, k, duration_ms=1000):
+    """SetColor: the whole light at once (h, s, b 0..65535, k kelvin). For white (s=0) this is
+    what switches on the strip's dedicated white LEDs; per-zone white doesn't."""
+    return lifx_packet(SET_COLOR, struct.pack("<BHHHHI", 0, int(h), int(s), int(b), int(k), int(duration_ms)))
+
+
+def set_color_zones(start, end, h, s, b, k, duration_ms=0, apply=1):
+    """SetColorZones: zones start..end (inclusive) to one color."""
+    return lifx_packet(SET_COLOR_ZONES, struct.pack("<BBHHHHIB", start, end, int(h), int(s), int(b), int(k),
+                                                    int(duration_ms), apply))
+
+
+def zone_runs(zones):
+    """[1, 2, 3, 7] -> [(1, 3), (7, 7)]"""
+    runs = []
+    for z in sorted(set(zones)):
+        if runs and z == runs[-1][1] + 1:
+            runs[-1] = (runs[-1][0], z)
+        else:
+            runs.append((z, z))
+    return runs
 
 
 def stop_firmware_effect():
@@ -808,6 +836,9 @@ class Engine:
         self.mode = "direct"      # or "homeassistant": looks are started by Home Assistant
         self.brightness = 80      # direct mode: brightness for looks that don't set their own
         self.white_k = 2700       # direct mode: the "Normal (white)" look
+        self.white_on = False     # the strip is on the whole-strip white (true white LEDs)
+        self.white_fade = 1.0     # seconds to fade into white
+        self._white_gen = 0       # bumps on every look change; a late dark-zone blank checks it
         self.on_brightness = lambda v: None
         self.on_pick = lambda cmd: None  # a look was picked by hand (cmd carried "src": "tap")
         self.fps_now = None  # None until a full 2 s window of the current look has been measured
@@ -852,7 +883,7 @@ class Engine:
             self.sock.sendto(set_light_power(False), (self.host, LIFX_PORT))
             return
         if lid == "normal":
-            cmd = {"effect": "static", "colors": [self.white_k], "block": 1}
+            cmd = {"effect": "white", "kelvin": self.white_k}
         else:
             cmd = {k: look[k] for k in ("effect", "colors", "block", "speed") if k in look}
         cmd["brightness"] = look.get("brightness", self.brightness)
@@ -870,12 +901,54 @@ class Engine:
         cmd = self.cmd
         if cmd:
             self.handle({**cmd, "brightness": self.brightness})  # not a new pick: no "src"
+        elif self.white_on:
+            self.handle({"effect": "white", "kelvin": self.white_k, "brightness": self.brightness})
+
+    def _white(self, cmd):
+        """Plain white on the strip's dedicated white LEDs: one whole-strip SetColor, then, once
+        the fade is over, blank the always-dark zones. A zone change during the fade makes the
+        strip drop its white LEDs and mix the white from the color LEDs instead."""
+        k = max(1500, min(9000, int(float(cmd.get("kelvin") or self.white_k))))
+        b = max(1, min(100, int(float(cmd.get("brightness") or self.brightness))))
+        dark = cmd.get("dark")
+        dark = [int(z) for z in (self.default_dark if dark is None else dark) if 0 <= int(z) < self.zones]
+        with self.lock:
+            if self.effect:
+                log.info("stop")
+            self.effect, self.cmd, self.since = None, None, time.time()
+            self.from_frame = self.last_frame = None
+            self.fps_now, self._rate_t, self._rate_f = None, time.monotonic(), self.frames
+            self.white_k, self.white_on = k, True
+            self._white_gen += 1
+            gen = self._white_gen
+            self.history.appendleft((self.since, "Normal (white)"))
+        fade = max(0.0, float(self.white_fade))
+        self.sock.sendto(set_light_power(True, 0), (self.host, LIFX_PORT))
+        self.sock.sendto(set_color(0, 0, b / 100 * 65535, k, fade * 1000), (self.host, LIFX_PORT))
+        log.info("white %d K, %d%%", k, b)
+        if dark:
+            t = threading.Timer(fade + 0.7, self._blank_dark, (gen, dark, k))
+            t.daemon = True
+            t.start()
+        self.on_state({"effect": "white", "kelvin": k, "brightness": b, "name": "Normal (white)"})
+
+    def _blank_dark(self, gen, dark, k):
+        if gen != self._white_gen or not self.white_on:  # something else started since
+            return
+        for a, z in zone_runs(dark):
+            self.sock.sendto(set_color_zones(a, z, 0, 0, 0, k), (self.host, LIFX_PORT))
 
     def handle(self, cmd):
         """Start / stop an effect. Safe to call from any thread."""
         cmd = dict(cmd)
         tapped = cmd.pop("src", None) == "tap"  # picked by hand; not kept, so a resume doesn't count again
         name = str(cmd.get("effect", "stop")).lower()
+        if name == "white":  # {"effect": "white", "kelvin": 2700, "brightness": 80}
+            self._white(cmd)
+            return
+        with self.lock:
+            self.white_on = False
+            self._white_gen += 1
         # Starting from idle (a white look or off): read what the strip shows, to fade from it.
         idle_view = None
         if name not in ("stop", "off", "none", "") and self.effect is None and self.crossfade > 0:

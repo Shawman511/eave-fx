@@ -1,6 +1,7 @@
 """Tests that need no light: looks, calendar, effects, crossfade, direct mode, HTTP."""
 import datetime
 import json
+import struct
 import os
 import sys
 import time
@@ -98,8 +99,10 @@ def test_direct_mode_starts_looks_and_brightness_restarts():
     assert fx.current_look_name(e, looks) == "Christmas meteor"
     e.set_brightness(40)
     assert e.cmd["brightness"] == 40
+    sent.clear()
     fx.start_look(e, looks, looks.find("normal"))
-    assert e.cmd["colors"] == [2700] and fx.current_look_name(e, looks) == "Normal (white)"
+    assert e.cmd is None and e.white_on and fx.current_look_name(e, looks) == "Normal (white)"
+    assert fx.SET_COLOR in [struct_type(p) for p in sent], "white is one whole-strip SetColor"
     fx.start_look(e, looks, looks.find("off"))
     assert e.cmd is None
     assert any(struct_type(p) == fx.SET_LIGHT_POWER for p in sent)
@@ -212,9 +215,15 @@ def test_holiday_draw_is_weighted_stable_and_avoids_repeats(tmp_path):
 def test_white_and_brightness_direct_mode():
     e = engine()
     e.sock = type("S", (), {"sendto": lambda *a: None})()
+    sent = []
+    e.sock = type("S", (), {"sendto": lambda self, pkt, addr: sent.append(pkt)})()
     assert fx.set_white(e, 4000, 60)
-    assert e.cmd["colors"] == [4000] and e.cmd["brightness"] == 60 and e.cmd["name"] == "Normal (white)"
-    assert fx.set_level(e, 30) and e.cmd["brightness"] == 30
+    assert e.cmd is None and e.white_on and e.white_k == 4000 and e.brightness == 60
+    color = [p for p in sent if struct_type(p) == fx.SET_COLOR][-1]
+    assert color[36:45] == struct.pack("<BHHHH", 0, 0, 0, int(0.6 * 65535), 4000)
+    sent.clear()
+    assert fx.set_level(e, 30) and e.white_on
+    assert struct.unpack("<H", [p for p in sent if struct_type(p) == fx.SET_COLOR][-1][41:43])[0] == int(0.3 * 65535)
 
 
 def test_white_and_brightness_homeassistant_mode():
@@ -315,3 +324,25 @@ def test_http_custom_direct_and_homeassistant(tmp_path):
                                                              "speed": 1.0, "name": "Custom twinkle"}}]
     finally:
         srv.shutdown()
+
+
+def test_white_blanks_dark_zones_only_after_the_fade():
+    """A zone change while the strip fades into white turns its white LEDs off, so the dark
+    zones are blanked once the fade is over, and not at all if another look starts first."""
+    e = engine()
+    sent = []
+    e.sock = type("S", (), {"sendto": lambda self, pkt, addr: sent.append((time.monotonic(), pkt))})()
+    e.white_fade = 0.1
+    t0 = time.monotonic()
+    e.handle({"effect": "white", "kelvin": 3000, "brightness": 70})
+    assert not [p for _, p in sent if struct_type(p) == fx.SET_COLOR_ZONES], "nothing per zone during the fade"
+    time.sleep(1.0)
+    zones = [(t, p) for t, p in sent if struct_type(p) == fx.SET_COLOR_ZONES]
+    assert [(p[36], p[37]) for _, p in zones] == [(22, 22), (30, 30)]
+    assert all(t - t0 >= 0.1 + 0.6 for t, _ in zones)
+    sent.clear()
+    e.handle({"effect": "white", "kelvin": 3000})
+    e.handle({"effect": "chase", "colors": [[255, 0, 0]]})
+    time.sleep(1.0)
+    assert not [p for _, p in sent if struct_type(p) == fx.SET_COLOR_ZONES] and not e.white_on
+    assert fx.zone_runs([5, 1, 2, 3, 7]) == [(1, 3), (5, 5), (7, 7)]
