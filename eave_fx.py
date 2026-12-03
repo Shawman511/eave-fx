@@ -21,6 +21,7 @@ MQTT (base topic FX_TOPIC, default eaves/fx):
   look/set     a look name or id (the Look select in Home Assistant)
   white/set    {"kelvin": 2700, "brightness": 80}: plain white
   holiday/start  start tonight's holiday look (for a sunset automation; not counted as a pick)
+                (also the "Back to tonight's look" button in Home Assistant)
   brightness/set   1-100 (direct mode)
   state        retained JSON of the running command (effect "off" when idle)
   look         retained name of the running look
@@ -35,6 +36,7 @@ HTTP (FX_HTTP_PORT, default 8787):
   GET  /frame.json, /looks.json   what the page polls
   POST /looks/<id>, /actions/<id>  start a look (only from FX_HTTP_ACTION_HOSTS, if set)
   POST /custom              start any movement with your own colors (JSON: effect, colors, speed, block, base)
+  POST /tonight             back to tonight's holiday look (not counted as a pick)
   POST /stars/<id>          star / unstar a look
   POST /white?kelvin=2700&brightness=80, /brightness?value=60
   GET  /healthz
@@ -1265,6 +1267,9 @@ def start_mqtt(engine, args, looks, state=None):
             "name": "Holiday look tonight", "unique_id": "eave_fx_holiday", "icon": "mdi:calendar-star",
             "state_topic": base + "/holiday", "value_template": "{{ value_json.look }}",
             "json_attributes_topic": base + "/holiday", "device": dev, **avail}), retain=True)
+        c.publish("homeassistant/button/eave_fx/tonight/config", json.dumps({
+            "name": "Back to tonight's look", "unique_id": "eave_fx_tonight", "icon": "mdi:calendar-refresh",
+            "command_topic": base + "/holiday/start", "device": dev, **avail}), retain=True)
         if engine.mode == "direct":
             c.publish("homeassistant/number/eave_fx/brightness/config", json.dumps({
                 "name": "Brightness", "unique_id": "eave_fx_brightness", "icon": "mdi:brightness-6",
@@ -1522,6 +1527,17 @@ class Widget:
         self._power = (0.0, None)
         return 200, f"Started {cmd['name']}."
 
+    def tonight(self):
+        """Back to tonight's holiday look after a hand pick (same as sunset; not counted as a pick)."""
+        holiday, look = self.state.tonight(self.looks)
+        if not look:
+            return 404, "No holiday look tonight."
+        if not start_look(self.e, self.looks, look, manual=False):
+            return 503, "Not connected to Home Assistant, so the look couldn't be started."
+        log.info("back to tonight's look: %s", look["name"])
+        self._power = (0.0, None)
+        return 200, f"Back to {look['name']}."
+
     def looks_json(self):
         # The page has White and Off buttons up top, so the built-in looks don't get a tab or tiles.
         groups = []
@@ -1576,6 +1592,8 @@ nav button[aria-selected=true]{background:var(--accent);border-color:var(--accen
 main{padding-top:18px;padding-bottom:40px}
 .tonight{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px;margin:0 0 14px;min-height:20px}
 .tonight .mdi{font-size:18px;color:#ffb347}
+.tonight button{margin-left:auto;flex:none;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;display:flex;align-items:center;gap:6px}
+.tonight button .mdi{font-size:16px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
 .look{position:relative;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:16px;padding:16px 10px 0;text-align:center;cursor:pointer;font:inherit;display:flex;flex-direction:column;align-items:center;gap:8px;overflow:hidden;min-height:112px;transition:border-color .15s,transform .15s}
 .look:hover{border-color:var(--accent);transform:translateY(-1px)}
@@ -1681,7 +1699,8 @@ function grid(){
     if(l.name===current){const lv=document.createElement("span");lv.className="live";lv.textContent="ON";b.append(lv)}
     b.onclick=()=>start(l);b.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();start(l)}};return b}));
   const t=$("tonight");t.replaceChildren();
-  if(data.tonight){const i=document.createElement("i");i.className="mdi mdi-calendar-star";t.append(i,data.tonight.holiday+" look tonight: "+data.tonight.look)}
+  if(data.tonight){const i=document.createElement("i");i.className="mdi mdi-calendar-star";t.append(i,data.tonight.holiday+" look tonight: "+data.tonight.look);
+    if(current!==data.tonight.look){const bk=document.createElement("button");bk.innerHTML='<i class="mdi mdi-calendar-refresh"></i>';bk.append("Back to tonight's look");bk.onclick=backTonight;t.append(bk)}}
   $("hint").textContent=tab==="Favorites"?"Favorites are the looks you star, then the ones picked most. Starred and often-picked looks also come up more on holiday nights.":"";
 }
 // ---- Custom: any movement with your own colors. Colors are "#rrggbb", "white" (soft white) or a kelvin number.
@@ -1761,6 +1780,10 @@ async function start(l){
   if(l.confirm&&!confirm(l.confirm))return;
   toast("Starting "+l.name+"…");
   try{toast((await post("looks/"+encodeURIComponent(l.id))).message||"Started")}catch(e){toast(e.message||"Couldn't reach the engine")}
+}
+async function backTonight(){
+  toast("Starting "+data.tonight.look+"…");
+  try{toast((await post("tonight")).message||"Started")}catch(e){toast(e.message||"Couldn't reach the engine")}
 }
 async function star(l){
   try{const j=await post("stars/"+encodeURIComponent(l.id));data=await (await fetch("looks.json",{cache:"no-store"})).json();grid();toast(j.message)}catch(e){toast(e.message)}
@@ -1846,6 +1869,8 @@ def start_http(widget, port, action_hosts):
                     code, msg = widget.custom(json.loads(self.rfile.read(n) or b"{}"))
                 elif path.startswith("/stars/"):
                     code, msg = widget.star(path[len("/stars/"):])
+                elif path == "/tonight":
+                    code, msg = widget.tonight()
                 elif path == "/white":
                     code, msg = widget.white(q.get("kelvin"), q.get("brightness"))
                 elif path == "/brightness":

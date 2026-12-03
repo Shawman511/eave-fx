@@ -346,3 +346,33 @@ def test_white_blanks_dark_zones_only_after_the_fade():
     time.sleep(1.0)
     assert not [p for _, p in sent if struct_type(p) == fx.SET_COLOR_ZONES] and not e.white_on
     assert fx.zone_runs([5, 1, 2, 3, 7]) == [(1, 3), (5, 5), (7, 7)]
+
+
+def test_http_back_to_tonights_look(tmp_path):
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    looks = fx.Looks(LOOKS)
+    picked = []
+    e.on_pick = lambda cmd: picked.append(cmd["name"])
+    w = fx.Widget(e, looks, state=fx.State(str(tmp_path / "s.json")))
+    tonight = {"look": looks.find("candy_cane_chase")}
+    w.state.tonight = lambda looks, day=None: ("Christmas", tonight["look"]) if tonight["look"] else (None, None)
+    srv = fx.start_http(w, 18797, set())
+    try:
+        base = "http://127.0.0.1:18797"
+
+        def post(path):
+            req = urllib.request.Request(base + path, method="POST")
+            return json.loads(urllib.request.urlopen(req).read())["message"]
+        post("/looks/normal")
+        picked.clear()
+        assert post("/tonight") == "Back to Candy cane chase."
+        assert e.cmd["name"] == "Candy cane chase"
+        assert picked == [], "going back to tonight's look isn't a hand pick"
+        assert "Back to tonight's look" in urllib.request.urlopen(base + "/").read().decode()
+        tonight["look"] = None
+        with pytest.raises(urllib.error.HTTPError) as err:
+            post("/tonight")
+        assert err.value.code == 404
+    finally:
+        srv.shutdown()

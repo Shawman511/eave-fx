@@ -31,7 +31,7 @@ zones). The light fades between frames, so motion looks smooth.
   blue & white, Halloween, 4th of July, pastels, sports colors and more. Add your own in a line of YAML.
 - **Holiday calendar**: tonight's look is drawn from the holiday's looks, weighted toward the ones you
   star and pick most, never the same two nights running (Easter and Thanksgiving dates are worked out
-  each year).
+  each year). Picked something else? **Back to tonight's look** puts the calendar's pick back on.
 - **Favorites that learn**: star looks on the web page; the most-picked looks join them automatically.
 - **One-tap White** with warmth (kelvin) and brightness sliders; brightness also dims a running effect.
 - **Your own colors on any movement**: the Custom tab (or the palette button on any look) lets you pick
@@ -140,7 +140,7 @@ two nights when there's a choice.
 ## Home Assistant
 
 Point `MQTT_HOST` at your broker (the Mosquitto add-on works) and the engine appears as a device
-with a **Look** select, **Brightness**, **Holiday look tonight**, **Effect** and **Status**. See
+with a **Look** select, **Brightness**, **Holiday look tonight**, a **Back to tonight's look** button, **Effect** and **Status**. See
 [homeassistant/README.md](homeassistant/README.md) for a dashboard card, holiday looks at sunset,
 a welcome light, and `FX_LOOK_MODE=homeassistant` for setups where your own scripts should stay in
 charge.
@@ -191,6 +191,7 @@ command-line flag (`python eave_fx.py --help`).
 | `GET /looks.json` | Looks by group, favorites, tonight's holiday look |
 | `POST /looks/<id>` | Start a look (also `/actions/<id>`) |
 | `POST /custom` | Start any movement with your own colors. JSON: `effect`, `colors` (`"#rrggbb"`, `"white"` or a kelvin number, up to 8), `speed` (negative reverses), `block`, optional `base` (look id it started from) |
+| `POST /tonight` | Back to tonight's holiday look after picking another one (not counted as a pick) |
 | `POST /stars/<id>` | Star or unstar a look |
 | `POST /white?kelvin=2700&brightness=80` | Plain white |
 | `POST /brightness?value=60` | Brightness of whatever is on |
