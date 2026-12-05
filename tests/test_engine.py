@@ -376,3 +376,131 @@ def test_http_back_to_tonights_look(tmp_path):
         assert err.value.code == 404
     finally:
         srv.shutdown()
+
+
+class FakeMQTT:
+    """Stands in for paho's Client: records subscriptions and publishes."""
+    def __init__(self, *a, **kw):
+        self.subs, self.pubs = [], []
+
+    def subscribe(self, topic):
+        self.subs.append(topic)
+
+    def publish(self, topic, payload=None, retain=False):
+        self.pubs.append((topic, payload))
+
+    def __getattr__(self, name):  # will_set, connect_async, loop_start, unsubscribe, ...
+        return lambda *a, **kw: None
+
+
+def fake_mqtt(monkeypatch, e, tmp_path):
+    import types
+    mod = types.ModuleType("paho.mqtt.client")
+    mod.Client = FakeMQTT
+    mod.CallbackAPIVersion = types.SimpleNamespace(VERSION2=2)
+    pkg, sub = types.ModuleType("paho"), types.ModuleType("paho.mqtt")
+    pkg.mqtt, sub.client = sub, mod
+    monkeypatch.setitem(sys.modules, "paho", pkg)
+    monkeypatch.setitem(sys.modules, "paho.mqtt", sub)
+    monkeypatch.setitem(sys.modules, "paho.mqtt.client", mod)
+    args = types.SimpleNamespace(topic="eaves/fx", mqtt_user="", mqtt_password="", mqtt_host="h", mqtt_port=1883,
+                                 public_url="")
+    c = fx.start_mqtt(e, args, fx.Looks(LOOKS), fx.State(str(tmp_path / "s.json")))
+    ok = types.SimpleNamespace(is_failure=False)
+    return c, lambda: c.on_connect(c, None, None, ok, None)
+
+
+def test_mqtt_reconnect_does_not_replay_the_retained_look(monkeypatch, tmp_path):
+    """Only a fresh start resumes the retained look. After a broker reconnect it would be our own
+    state, and replaying it could switch on a strip Home Assistant turned off meanwhile."""
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    c, connect = fake_mqtt(monkeypatch, e, tmp_path)
+    connect()
+    assert "eaves/fx/state" in c.subs, "first connect: pick up the look from before a restart"
+    c.subs.clear()
+    connect()  # broker reconnect, strip idle
+    assert "eaves/fx/state" not in c.subs
+    assert ("eaves/fx/state", json.dumps({"effect": "off"})) in c.pubs
+
+    e2 = engine()
+    e2.sock = type("S", (), {"sendto": lambda *a: None})()
+    e2.white_fade = 0.0
+    e2.handle({"effect": "white", "kelvin": 3000, "brightness": 50})
+    c2, connect2 = fake_mqtt(monkeypatch, e2, tmp_path)
+    connect2()
+    assert "eaves/fx/state" not in c2.subs, "white is on: nothing to resume"
+    state = [json.loads(p) for t, p in c2.pubs if t == "eaves/fx/state"][-1]
+    assert state["effect"] == "white" and state["kelvin"] == 3000 and state["brightness"] == 50
+
+
+def test_white_is_not_overwritten_by_a_frame_in_flight():
+    import threading
+    e = engine(crossfade=0)
+    sent = []
+    def send(self, pkt, addr):  # sending a frame takes a moment, so white could slip in between
+        if struct_type(pkt) == fx.SET_EXTENDED_COLOR_ZONES:
+            time.sleep(0.05)
+        sent.append(struct_type(pkt))
+    e.sock = type("S", (), {"sendto": send})()
+    e.handle({"effect": "chase", "colors": [[255, 0, 0]], "brightness": 80})
+    slow = e.effect.frame
+    e.effect.frame = lambda t, dt: (time.sleep(0.2), slow(t, dt))[1]
+    sent.clear()
+    r = threading.Thread(target=e.render_once)
+    r.start()
+    time.sleep(0.05)
+    e.handle({"effect": "white", "kelvin": 2700, "brightness": 80})
+    r.join()
+    assert fx.SET_COLOR in sent
+    assert fx.SET_EXTENDED_COLOR_ZONES not in sent[sent.index(fx.SET_COLOR):], "no old frame after white"
+
+
+def test_overlay_puts_a_still_look_back_and_skips_dark_zones(monkeypatch):
+    e = engine()
+    sent = []
+    e.sock = type("S", (), {"sendto": lambda self, pkt, addr: sent.append(pkt)})()
+    red = [(0.0, 1.0, 0.5, 3500)] * 120
+    monkeypatch.setattr(fx, "read_strip", lambda host, timeout=0.6: red)
+    e.handle_overlay({"zones": [0, 1, 2, 22], "color": "white", "seconds": 0.05})
+    assert e.overlay[0] == {0, 1, 2}, "dark zone 22 is never lit"
+    e.render_once()
+    time.sleep(0.1)
+    sent.clear()
+    e.render_once()
+    assert sent == [fx.set_extended_color_zones(0, [fx.to_hsbk(*red[0])] * 3, 400, 1)], "zones put back"
+
+    e2 = engine()
+    sent2 = []
+    e2.sock = type("S", (), {"sendto": lambda self, pkt, addr: sent2.append(struct_type(pkt))})()
+    e2.white_fade = 0.0
+    e2.handle({"effect": "white", "kelvin": 2700, "brightness": 80, "dark": [5]})
+    e2.handle_overlay({"zones": [4, 5, 6], "color": "white", "seconds": 300})
+    assert e2.overlay[0] == {4, 6}, "white's own dark zones count"
+    sent2.clear()
+    e2.handle_overlay({"clear": True})
+    assert fx.SET_COLOR in sent2, "white is set again (the overlay's zone writes dropped the white LEDs)"
+
+
+def test_custom_color_value_sets_brightness():
+    f = fx.Static(3, {"colors": [[0, 0, 0], [128, 0, 0], [255, 0, 0]], "block": 1, "brightness": 80}).frame(0, 0.1)
+    assert f[0][2] == 0, "black stays off"
+    assert abs(f[1][2] - 0.8 * 128 / 255) < 1e-6 and abs(f[2][2] - 0.8) < 1e-6
+
+
+def test_reversed_meteor_lights_the_strip():
+    m = fx.Meteor(120, {"colors": [[255, 0, 0]], "speed": -1, "brightness": 80})
+    lit = 0
+    for i in range(60):
+        lit = max(lit, sum(1 for z in m.frame(i / 12, 1 / 12) if z[2] > 0.1))
+    assert lit > 5, "meteors come in from the far end"
+    assert len(m.meteors) < 10, "meteors are removed once they pass the near end"
+
+
+def test_direct_mode_look_button_answers_right_away():
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    w = fx.Widget(e, fx.Looks(LOOKS))
+    t = time.monotonic()
+    assert w.start("candy_cane_chase")[0] == 200
+    assert time.monotonic() - t < 1.0

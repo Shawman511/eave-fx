@@ -419,18 +419,19 @@ class State:
 # ----------------------------------------------------------------------------- colors
 
 def parse_color(c):
-    """-> (h 0..1, s 0..1, kelvin). Brightness comes from the effect."""
+    """-> (h 0..1, s 0..1, kelvin, value 0..1). The effect's brightness is scaled by the color's own
+    value, so a dark red (#800000) is half as bright as red and black stays off."""
     if isinstance(c, str):  # "white": soft mixed white, same as the HA looks
-        return (120 / 360, 0.10, 3500)
+        return (120 / 360, 0.10, 3500, 1.0)
     if isinstance(c, (int, float)):  # kelvin: true white
-        return (0.0, 0.0, max(1500, min(9000, int(c))))
+        return (0.0, 0.0, max(1500, min(9000, int(c))), 1.0)
     r, g, b = (max(0, min(255, int(v))) / 255 for v in c[:3])
-    h, s, _v = colorsys.rgb_to_hsv(r, g, b)
-    return (h, s, 3500)
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    return (h, s, 3500, v)
 
 
 def mix(a, b, f):
-    """Blend two (h, s, k) colors; hue takes the short way round."""
+    """Blend two (h, s, k) or (h, s, k, value) colors; hue takes the short way round."""
     dh = ((b[0] - a[0] + 0.5) % 1.0) - 0.5
     if a[1] < 0.02:
         h = b[0]
@@ -438,7 +439,10 @@ def mix(a, b, f):
         h = a[0]
     else:
         h = (a[0] + dh * f) % 1.0
-    return (h, a[1] + (b[1] - a[1]) * f, int(a[2] + (b[2] - a[2]) * f))
+    out = (h, a[1] + (b[1] - a[1]) * f, int(a[2] + (b[2] - a[2]) * f))
+    if len(a) > 3 and len(b) > 3:
+        out += (a[3] + (b[3] - a[3]) * f,)
+    return out
 
 
 def to_hsbk(h, s, v, k):
@@ -465,7 +469,7 @@ class Effect:
 
 class Static(Effect):
     def frame(self, t, dt):
-        return [(*self.pattern(i)[:2], self.bri, self.pattern(i)[2]) for i in range(self.n)]
+        return [(p[0], p[1], self.bri * p[3], p[2]) for p in map(self.pattern, range(self.n))]
 
 
 class Chase(Effect):
@@ -479,7 +483,7 @@ class Chase(Effect):
             a = self.pal[int(math.floor(x)) % len(self.pal)]
             b = self.pal[(int(math.floor(x)) + 1) % len(self.pal)]
             c = mix(a, b, max(0.0, (f - 0.8) / 0.2))  # crisp blocks, soft edge
-            out.append((c[0], c[1], self.bri, c[2]))
+            out.append((c[0], c[1], self.bri * c[3], c[2]))
         return out
 
 
@@ -493,7 +497,7 @@ class Fade(Effect):
         f = x - int(x)
         f = f * f * (3 - 2 * f)
         c = mix(a, b, f)
-        return [(c[0], c[1], self.bri, c[2])] * self.n
+        return [(c[0], c[1], self.bri * c[3], c[2])] * self.n
 
 
 class Twinkle(Effect):
@@ -512,9 +516,9 @@ class Twinkle(Effect):
             self.level[random.randrange(self.n)] = 1.0
         out = []
         for i in range(self.n):
-            h, s, k = self.pattern(i)
+            h, s, k, pv = self.pattern(i)
             l = self.level[i]
-            out.append((h, s * (1 - 0.6 * l), self.base + (self.peak - self.base) * l, k))
+            out.append((h, s * (1 - 0.6 * l), (self.base + (self.peak - self.base) * l) * pv, k))
         return out
 
 
@@ -530,17 +534,19 @@ class Meteor(Effect):
     def frame(self, t, dt):
         fade = math.exp(-dt / 0.35)
         trail = [(h, s, v * fade * (0.7 + 0.3 * random.random()), k) for h, s, v, k in self.trail]
+        back = self.speed < 0  # negative speed: meteors come in from the far end
         if t >= self.next:
             c = random.choice(self.pal)
-            self.meteors.append([-3.0, c])
-            self.next = t + random.uniform(0.8, 2.2) / max(0.2, self.speed)
+            self.meteors.append([self.n + 3.0 if back else -3.0, c])
+            self.next = t + random.uniform(0.8, 2.2) / max(0.2, abs(self.speed))
         v_zps = 20 * self.speed
         for m in self.meteors:
             start = m[0]
             m[0] += v_zps * dt
-            for z in range(int(max(0, start)), int(min(self.n, m[0] + 1))):
-                trail[z] = (m[1][0], m[1][1], self.bri, m[1][2])
-        self.meteors = [m for m in self.meteors if m[0] < self.n + 3]
+            lo, hi = (m[0], start) if back else (start, m[0])
+            for z in range(int(max(0, math.ceil(lo) if back else lo)), int(min(self.n, hi + 1))):
+                trail[z] = (m[1][0], m[1][1], self.bri * m[1][3], m[1][2])
+        self.meteors = [m for m in self.meteors if -3 < m[0] < self.n + 3]
         self.trail = trail
         return [(h, s * (0.8 if v > self.bri * 0.9 else 1.0), v, k) for h, s, v, k in trail]
 
@@ -582,8 +588,8 @@ class Flicker(Effect):
             if random.random() < 2.5 * dt * self.speed:
                 self.target[i] = random.uniform(0.45, 1.0) if random.random() < 0.6 else 1.0
             self.v[i] += (self.target[i] - self.v[i]) * k
-            h, s, kel = self.pattern(i)
-            out.append((h, s, self.bri * self.v[i], kel))
+            h, s, kel, pv = self.pattern(i)
+            out.append((h, s, self.bri * self.v[i] * pv, kel))
         return out
 
 
@@ -599,7 +605,7 @@ class Breathe(Effect):
     def frame(self, t, dt):
         f = 0.5 - 0.5 * math.cos(2 * math.pi * t * self.speed / 6)
         v = self.bri * (0.15 + 0.85 * f)
-        return [(*self.pattern(i)[:2], v, self.pattern(i)[2]) for i in range(self.n)]
+        return [(p[0], p[1], v * p[3], p[2]) for p in map(self.pattern, range(self.n))]
 
 
 class Show(Effect):
@@ -620,8 +626,8 @@ class Show(Effect):
         f = f * f * (3 - 2 * f)
         out = []
         for i in range(self.n):
-            h, s, kel = self.pal[(int(i / self.block) + k) % len(self.pal)]
-            out.append((h, s, self.bri * f, kel))
+            h, s, kel, pv = self.pal[(int(i / self.block) + k) % len(self.pal)]
+            out.append((h, s, self.bri * f * pv, kel))
         return out
 
 
@@ -639,7 +645,7 @@ class Wipe(Effect):
             pos = i if self.speed >= 0 else self.n - 1 - i
             f = max(0.0, min(1.0, head - pos))  # one-zone soft edge
             c = mix(old, new, f)
-            out.append((c[0], c[1], self.bri, c[2]))
+            out.append((c[0], c[1], self.bri * c[3], c[2]))
         return out
 
 
@@ -657,9 +663,8 @@ class Scanner(Effect):
         for i in range(self.n):
             d = abs(i - head)
             glow = math.exp(-d / 2.5) if d < 14 else 0.0
-            h, s, kel = self.pattern(i)
-            c = mix((h, s, kel), hc, glow)
-            out.append((c[0], c[1], self.bri * (0.2 + 0.8 * glow), c[2]))
+            c = mix(self.pattern(i), hc, glow)
+            out.append((c[0], c[1], self.bri * (0.2 + 0.8 * glow) * c[3], c[2]))
         return out
 
 
@@ -697,8 +702,7 @@ class Ripple(Effect):
         self.drops = [d for d in self.drops if t - d[1] < 2.5 / sp]
         out = []
         for i in range(self.n):
-            h, s, kel = self.pattern(i)
-            col, lvl = (h, s, kel), 0.15
+            col, lvl = self.pattern(i), 0.15
             for c0, t0, dc in self.drops:
                 age = (t - t0) * sp
                 r = age * 18
@@ -706,7 +710,7 @@ class Ripple(Effect):
                 if ring > 0.02:
                     col = mix(col, dc, min(1.0, ring * 1.5))
                     lvl = max(lvl, ring)
-            out.append((col[0], col[1], self.bri * lvl, col[2]))
+            out.append((col[0], col[1], self.bri * lvl * col[3], col[2]))
         return out
 
 
@@ -724,8 +728,8 @@ class Marquee(Effect):
             on = (g + k) % 2 == 0
             was = (g + k - 1) % 2 == 0
             lvl = (f if on else 1 - f) if on != was else (1.0 if on else 0.0)
-            h, s, kel = self.pattern(i)
-            out.append((h, s, self.bri * (0.06 + 0.94 * lvl), kel))
+            h, s, kel, pv = self.pattern(i)
+            out.append((h, s, self.bri * (0.06 + 0.94 * lvl) * pv, kel))
         return out
 
 
@@ -736,8 +740,8 @@ class Wave(Effect):
         out = []
         for i in range(self.n):
             w = 0.5 + 0.5 * math.sin(2 * math.pi * (i - t * 10 * self.speed) / 24)
-            h, s, kel = self.pattern(i)
-            out.append((h, s, self.bri * (0.08 + 0.92 * w * w), kel))
+            h, s, kel, pv = self.pattern(i)
+            out.append((h, s, self.bri * (0.08 + 0.92 * w * w) * pv, kel))
         return out
 
 
@@ -756,7 +760,7 @@ class Cycle(Effect):
             f = max(0.0, (u - 0.55) / 0.45)  # hold, then fade
             f = f * f * (3 - 2 * f)
             c = mix(self.pal[k % n], self.pal[(k + 1) % n], f)
-            out.append((c[0], c[1], self.bri, c[2]))
+            out.append((c[0], c[1], self.bri * c[3], c[2]))
         return out
 
 
@@ -793,7 +797,7 @@ class Shuffle(Effect):
         for i in range(self.n):
             f = self.f[i] * self.f[i] * (3 - 2 * self.f[i])
             c = mix(self.src[i], self.pal[self.idx[i]], f)
-            out.append((c[0], c[1], self.bri, c[2]))
+            out.append((c[0], c[1], self.bri * c[3], c[2]))
         return out
 
 
@@ -822,10 +826,14 @@ class Engine:
         self.t0 = 0.0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.lock = threading.Lock()
+        # Held while a frame is drawn and sent, and while white is set, so a frame computed just
+        # before White can't land on the strip after it.
+        self.tx = threading.Lock()
         self.on_state = lambda cmd: None
         # Timed overlay: some zones held at one color on top of whatever is running
         # (e.g. a white path light on the driveway run when someone arrives home).
-        self.overlay = None  # (set of zones, (h, s, v, k), monotonic expiry)
+        self.overlay = None  # (set of zones, (h, s, v, k), monotonic expiry, colors to put back or None)
+        self._overlay_done = None  # an overlay that just ran out, for the frame loop to clean up
         # For the status widget.
         self.started = time.time()
         self.since = None          # wall time the current effect started
@@ -838,6 +846,7 @@ class Engine:
         self.mode = "direct"      # or "homeassistant": looks are started by Home Assistant
         self.brightness = 80      # direct mode: brightness for looks that don't set their own
         self.white_k = 2700       # direct mode: the "Normal (white)" look
+        self.white_b = 80         # its brightness
         self.white_on = False     # the strip is on the whole-strip white (true white LEDs)
         self.white_fade = 1.0     # seconds to fade into white
         self._white_gen = 0       # bumps on every look change; a late dark-zone blank checks it
@@ -855,26 +864,62 @@ class Engine:
         eff = str(cmd.get("effect", "")).lower()
         return name or (eff[:1].upper() + eff[1:])
 
+    def state_now(self):
+        """What's on, for the retained MQTT state: the running effect, white, or off."""
+        if self.cmd:
+            return self.cmd
+        if self.white_on:
+            return {"effect": "white", "kelvin": self.white_k, "brightness": self.white_b, "name": "Normal (white)"}
+        return {"effect": "off"}
+
     def handle_overlay(self, cmd):
         """{"zones": [0, 1, ...], "color": "white" | kelvin | [r,g,b], "brightness": 100, "seconds": 300}
-        or {"clear": true}. Dark zones are never lit. Safe to call from any thread."""
+        or {"clear": true}. Dark zones are never lit. With no effect running the zones are put back
+        as they were when it ends. Safe to call from any thread."""
+        secs = float(cmd.get("seconds", 0) or 0)
+        if cmd.get("clear") or secs <= 0:
+            with self.lock:
+                ov, self.overlay = self.overlay, None
+            log.info("overlay cleared")
+            if ov:
+                with self.tx:
+                    self._end_overlay(ov)
+            return
+        saved = None
+        if self.effect is None and self.overlay is None and not self.white_on:
+            saved = read_strip(self.host)  # still look: remember it, to put back afterwards
         with self.lock:
-            secs = float(cmd.get("seconds", 0) or 0)
-            if cmd.get("clear") or secs <= 0:
-                self.overlay = None
-                log.info("overlay cleared")
-                return
-            zones = {int(z) for z in cmd.get("zones", []) if 0 <= int(z) < self.zones} - self.dark
-            h, s, k = parse_color(cmd.get("color", "white"))
-            v = max(0.0, min(1.0, float(cmd.get("brightness", 100)) / 100))
-            self.overlay = (zones, (h, s, v, k), time.monotonic() + secs)
+            if self.overlay is not None:
+                saved = self.overlay[3]
+            dark = self.dark or set(self.default_dark)
+            zones = {int(z) for z in cmd.get("zones", []) if 0 <= int(z) < self.zones} - dark
+            h, s, k, cv = parse_color(cmd.get("color", "white"))
+            v = max(0.0, min(1.0, float(cmd.get("brightness", 100)) / 100)) * cv
+            self.overlay = (zones, (h, s, v, k), time.monotonic() + secs, saved)
             log.info("overlay %d zones for %.0f s", len(zones), secs)
 
     def _overlay_now(self):
         ov = self.overlay
         if ov and time.monotonic() >= ov[2]:
-            self.overlay = ov = None
+            self.overlay, self._overlay_done, ov = None, ov, None
         return ov
+
+    def _end_overlay(self, ov):
+        """An overlay ended (call with self.tx held). A running effect repaints by itself; white is
+        set again (a zone write drops the white LEDs); a still look gets its saved colors back."""
+        if self.effect is not None:
+            return
+        if self.white_on:
+            self._send_white(self.white_k, self.white_b, sorted(self.dark), self._white_gen, fade=0.5)
+            return
+        saved = ov[3]
+        if not saved:
+            return
+        for a, z in zone_runs(sorted(ov[0])):
+            for s0 in range(a, z + 1, MAX_ZONES_PER_PACKET):
+                cnt = min(MAX_ZONES_PER_PACKET, z + 1 - s0)
+                cols = [to_hsbk(*saved[i]) if i < len(saved) else to_hsbk(0, 0, 0, 3500) for i in range(s0, s0 + cnt)]
+                self.sock.sendto(set_extended_color_zones(s0, cols, 400, 1), (self.host, LIFX_PORT))
 
     def start_look(self, look, manual=True):
         """Direct mode: start a look from looks.yaml right here. manual: picked by a person (counts
@@ -914,25 +959,30 @@ class Engine:
         b = max(1, min(100, int(float(cmd.get("brightness") or self.brightness))))
         dark = cmd.get("dark")
         dark = [int(z) for z in (self.default_dark if dark is None else dark) if 0 <= int(z) < self.zones]
-        with self.lock:
-            if self.effect:
-                log.info("stop")
-            self.effect, self.cmd, self.since = None, None, time.time()
-            self.from_frame = self.last_frame = None
-            self.fps_now, self._rate_t, self._rate_f = None, time.monotonic(), self.frames
-            self.white_k, self.white_on = k, True
-            self._white_gen += 1
-            gen = self._white_gen
-            self.history.appendleft((self.since, "Normal (white)"))
-        fade = max(0.0, float(self.white_fade))
+        with self.tx:  # no frame of the old look can go out after this
+            with self.lock:
+                if self.effect:
+                    log.info("stop")
+                self.effect, self.cmd, self.since = None, None, time.time()
+                self.from_frame = self.last_frame = None
+                self.fps_now, self._rate_t, self._rate_f = None, time.monotonic(), self.frames
+                self.white_k, self.white_b, self.white_on = k, b, True
+                self.dark = set(dark)
+                self._white_gen += 1
+                gen = self._white_gen
+                self.history.appendleft((self.since, "Normal (white)"))
+            self._send_white(k, b, dark, gen)
+        log.info("white %d K, %d%%", k, b)
+        self.on_state({"effect": "white", "kelvin": k, "brightness": b, "name": "Normal (white)"})
+
+    def _send_white(self, k, b, dark, gen, fade=None):
+        fade = max(0.0, float(self.white_fade if fade is None else fade))
         self.sock.sendto(set_light_power(True, 0), (self.host, LIFX_PORT))
         self.sock.sendto(set_color(0, 0, b / 100 * 65535, k, fade * 1000), (self.host, LIFX_PORT))
-        log.info("white %d K, %d%%", k, b)
         if dark:
             t = threading.Timer(fade + 0.7, self._blank_dark, (gen, dark, k))
             t.daemon = True
             t.start()
-        self.on_state({"effect": "white", "kelvin": k, "brightness": b, "name": "Normal (white)"})
 
     def _blank_dark(self, gen, dark, k):
         if gen != self._white_gen or not self.white_on:  # something else started since
@@ -991,6 +1041,14 @@ class Engine:
             self.on_pick(cmd)
 
     def render_once(self):
+        with self.tx:
+            self._render()
+            with self.lock:
+                done, self._overlay_done = self._overlay_done, None
+            if done:
+                self._end_overlay(done)
+
+    def _render(self):
         dur = 1000 / self.fps
         with self.lock:
             ov = self._overlay_now()
@@ -1178,7 +1236,7 @@ def start_mqtt(engine, args, looks, state=None):
     if args.mqtt_user:
         client.username_pw_set(args.mqtt_user, args.mqtt_password)
     client.will_set(base + "/status", "offline", retain=True)
-    restore = {"pending": False}
+    restore = {"pending": False, "tried": False}
 
     def publish_look(power=_ASK):
         try:
@@ -1223,7 +1281,7 @@ def start_mqtt(engine, args, looks, state=None):
         if restore["pending"]:  # nothing retained to resume
             restore["pending"] = False
             client.unsubscribe(base + "/state")
-            publish_state(engine.cmd or {"effect": "off"})
+            publish_state(engine.state_now())
 
     def on_connect(c, userdata, flags, reason, props):
         if reason.is_failure:
@@ -1238,14 +1296,17 @@ def start_mqtt(engine, args, looks, state=None):
         c.subscribe(base + "/brightness/set")
         c.subscribe(base + "/white/set")
         c.subscribe(base + "/holiday/start")
-        if engine.cmd is None:
+        if not restore["tried"] and engine.cmd is None and not engine.white_on:
             # Just started: pick up the look that was running before a restart or redeploy (the
-            # retained state), instead of leaving the eaves on a still frame.
-            restore["pending"] = True
+            # retained state), instead of leaving the eaves on a still frame. Only once: after a
+            # broker reconnect the retained state is our own, and replaying it could switch on a
+            # strip that Home Assistant has since turned off.
+            restore["tried"] = restore["pending"] = True
             c.subscribe(base + "/state")
             threading.Timer(3.0, finish_restore).start()
         else:
-            publish_state(engine.cmd)
+            restore["tried"] = True
+            publish_state(engine.state_now())
         c.publish(base + "/status", "online", retain=True)
         dev = {"identifiers": ["eave_fx"], "name": "Eave effects engine", "manufacturer": "self-hosted",
                "model": "eave_fx", **({"configuration_url": args.public_url} if args.public_url else {})}
@@ -1288,11 +1349,11 @@ def start_mqtt(engine, args, looks, state=None):
                     c.unsubscribe(base + "/state")
                     prev = json.loads(text or "{}")
                     if isinstance(prev, dict) and str(prev.get("effect", "off")) not in ("off", "stop", "") \
-                            and engine.cmd is None:
+                            and engine.cmd is None and not engine.white_on:
                         log.info("resuming %s after restart", engine.label(prev))
                         engine.handle(prev)
                     else:
-                        publish_state(engine.cmd or {"effect": "off"})
+                        publish_state(engine.state_now())
                 return
             if msg.topic.endswith("/look/set"):
                 look = looks.find(text)
@@ -1468,15 +1529,16 @@ class Widget:
         look = self.looks.find(look_id)
         if not look:
             return 404, f"No look {look_id!r}."
+        before = self.e.since
         if not start_look(self.e, self.looks, look):
             return 503, "Not connected to Home Assistant, so the look couldn't be started."
         log.info("look button: %s", look["name"])
-        # Give Home Assistant a moment, so a refresh right after shows the new look.
-        before = self.e.since
-        for _ in range(30):
-            time.sleep(0.1)
-            if self.e.since != before:
-                break
+        if self.e.mode == "homeassistant":
+            # Give Home Assistant a moment, so a refresh right after shows the new look.
+            for _ in range(30):
+                if self.e.since != before:
+                    break
+                time.sleep(0.1)
         self._power = (0.0, None)
         return 200, f"Started {look['name']}."
 
@@ -1813,6 +1875,8 @@ async function poll(){
   setTimeout(poll,document.hidden?3000:250);
 }
 window.addEventListener("hashchange",()=>{const h=decodeURIComponent(location.hash.slice(1));if(data&&names().includes(h)&&h!==tab){tab=h;tabs();grid()}});
+async function refresh(){try{await loadLooks();if(tab!=="Custom")grid()}catch(e){}}  // tonight's look changes at midnight
+setInterval(refresh,300000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh()});
 (async()=>{await loadLooks();tabs();grid();poll()})();
 </script></body></html>
 """

@@ -117,7 +117,7 @@ looks:
 
 | Key | |
 |---|---|
-| `colors` | `[r, g, b]`, `"white"` (a soft white that sits well next to colors) or a kelvin number like `2700` (true white when every zone is white) |
+| `colors` | `[r, g, b]` (a darker color is dimmer: `[128, 0, 0]` is half-bright red), `"white"` (a soft white that sits well next to colors) or a kelvin number like `2700` (true white when every zone is white) |
 | `block` | Zones per color before the pattern repeats (default 3). `1` gives every bulb its own color, like a string of classic multicolor bulbs |
 | `speed` | 1.0 is normal; 2 is twice as fast; negative runs the other way |
 | `brightness` | 1-100; otherwise the Brightness setting |

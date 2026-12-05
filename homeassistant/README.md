@@ -129,11 +129,15 @@ automation:
                        | selectattr(0, 'in', ['effect','colors','block','speed','brightness','name']) | list) }}
           - conditions: "{{ req.script == 'eave_restore' }}"
             sequence:
+              - action: mqtt.publish        # stop the running effect first, or its next frame paints over white
+                data: { topic: eaves/fx/set, payload: '{"effect": "stop"}' }
               - action: light.turn_on       # your white look
                 target: { entity_id: light.house_eaves }
                 data: { kelvin: 2700, brightness_pct: 80 }
           - conditions: "{{ req.script == 'off' }}"
             sequence:
+              - action: mqtt.publish        # stop streaming, then power off
+                data: { topic: eaves/fx/set, payload: '{"effect": "stop"}' }
               - action: light.turn_off
                 target: { entity_id: light.house_eaves }
 
