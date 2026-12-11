@@ -673,6 +673,8 @@ def test_home_assistant_gets_the_engines_controls(monkeypatch, tmp_path):
 
     mqtt_msg(c, "light/set", json.dumps({"state": "ON", "effect": "Candy cane chase", "brightness": 40}))
     assert e.cmd["name"] == "Candy cane chase" and e.cmd["brightness"] == 40
+    mqtt_msg(c, "speed/set", "1")
+    assert e.cmd["name"] == "Candy cane chase", "the same speed keeps the look's name"
     mqtt_msg(c, "speed/set", "3")
     assert e.cmd["speed"] == 3
     mqtt_msg(c, "light/set", json.dumps({"state": "OFF"}))

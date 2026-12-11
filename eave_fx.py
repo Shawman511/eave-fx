@@ -1138,7 +1138,11 @@ class Engine:
                 if self.effect is None or self.cmd is None:
                     raise ValueError("the look stopped")
                 new = {**self.cmd, **params}
-                if "name" not in params and set(params) - {"brightness"}:  # brightness alone keeps the name
+                was = {"speed": 1.0, "block": 3, **self.cmd}  # a look that leaves them out runs at these
+                changed = {k for k in params if k != "brightness" and json.dumps(params[k]) != json.dumps(was.get(k))
+                           and not (isinstance(params[k], (int, float)) and isinstance(was.get(k), (int, float))
+                                    and float(params[k]) == float(was[k]))}
+                if "name" not in params and changed:  # brightness alone, or the same values, keep the name
                     new["name"] = tweaked_name(self.cmd.get("name"), new.get("effect"))
                 now = time.monotonic()
                 old = self.effect.rate()
