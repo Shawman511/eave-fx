@@ -25,6 +25,8 @@ MQTT (base topic FX_TOPIC, default eaves/fx):
   settings/set {"dark": [22, 30], "crossfade": 1, "white_k": 2700, "brightness": 80}; settings is retained
   resume       turn back on with the last look or white that was on (after a person spotlight,
                or at sunset when the holiday looks are off)
+  schedule/<id>/set  ON/OFF: turn a schedule on or off (a Home Assistant switch per schedule)
+  schedule_skip/set  ON: skip the schedules for the rest of today; schedule_next is the next step
   holiday/start  start tonight's holiday look (for a sunset automation; not counted as a pick)
                 (also the "Back to tonight's look" button in Home Assistant)
   brightness/set   1-100 (direct mode)
@@ -355,7 +357,8 @@ class State:
     def __init__(self, path=None):
         self.path = path
         self.lock = threading.RLock()
-        self.data = {"stars": [], "picks": {}, "nights": [], "mine": [], "settings": {}, "last_on": None}
+        self.data = {"stars": [], "picks": {}, "nights": [], "mine": [], "settings": {}, "last_on": None,
+                     "schedules": [], "schedule_skip": None, "schedule_fired": []}
         if path and os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as f:
@@ -1532,10 +1535,376 @@ def set_level(engine, value):
     return True
 
 
-def start_mqtt(engine, args, looks, state=None):
+# ----------------------------------------------------------------------------- schedules
+
+MAX_SCHEDULES = 20
+MAX_STEPS = 12
+SCHEDULE_ACTIONS = ("look", "tonight", "resume", "white", "off")
+DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def sun_times(day, lat, lon):
+    """(sunrise, sunset) for a date as local aware datetimes, or None for one that doesn't happen
+    (polar day or night). The almanac sunrise equation; within a minute or two of the tables."""
+    import datetime
+    rad, deg = math.radians, math.degrees
+    n = day.timetuple().tm_yday
+    lng_hour = lon / 15.0
+    out = []
+    for rising in (True, False):
+        t = n + ((6 if rising else 18) - lng_hour) / 24.0
+        m = 0.9856 * t - 3.289
+        lon_sun = (m + 1.916 * math.sin(rad(m)) + 0.020 * math.sin(rad(2 * m)) + 282.634) % 360
+        ra = deg(math.atan(0.91764 * math.tan(rad(lon_sun)))) % 360
+        ra = (ra + (math.floor(lon_sun / 90) * 90 - math.floor(ra / 90) * 90)) / 15.0
+        sin_dec = 0.39782 * math.sin(rad(lon_sun))
+        cos_dec = math.cos(math.asin(sin_dec))
+        cos_h = (math.cos(rad(90.833)) - sin_dec * math.sin(rad(lat))) / (cos_dec * math.cos(rad(lat)))
+        if not -1 <= cos_h <= 1:
+            out.append(None)
+            continue
+        h = (360 - deg(math.acos(cos_h)) if rising else deg(math.acos(cos_h))) / 15.0
+        ut = (h + ra - 0.06571 * t - 6.622 - lng_hour) % 24
+        midnight = datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.timezone.utc)
+        when = midnight + datetime.timedelta(hours=ut)
+        # The UTC time can land on the next or previous UTC day; keep it on the local date asked for.
+        local = when.astimezone()
+        if local.date() != day:
+            local += datetime.timedelta(days=(day - local.date()).days)
+        out.append(local)
+    return tuple(out)
+
+
+def _mmdd(s):
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", str(s).strip())
+    if not m or not (1 <= int(m.group(1)) <= 12 and 1 <= int(m.group(2)) <= 31):
+        raise ValueError(f"date {s!r}: use MM-DD, like 12-24")
+    return f"{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+
+
+def clean_schedule(body, looks, have_sun=True):
+    """Check a schedule from the web page. Raises ValueError with a message people can act on."""
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
+    name = str(body.get("name") or "").strip()[:40]
+    if not name:
+        raise ValueError("give the schedule a name")
+    days = sorted({int(d) for d in body.get("days") or [] if 0 <= int(d) <= 6})
+    dates = None
+    if body.get("dates"):
+        d = body["dates"]
+        dates = {"from": _mmdd(d.get("from")), "to": _mmdd(d.get("to") or d.get("from"))}
+    steps = []
+    for s in (body.get("steps") or [])[:MAX_STEPS]:
+        step = {}
+        if s.get("sun"):
+            if s["sun"] not in ("sunrise", "sunset"):
+                raise ValueError("sun is sunrise or sunset")
+            if not have_sun:
+                raise ValueError("sunrise and sunset need the house's location (FX_LATITUDE and FX_LONGITUDE)")
+            step["sun"] = s["sun"]
+            step["offset"] = max(-180, min(180, int(float(s.get("offset") or 0))))
+        else:
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(s.get("at") or "").strip())
+            if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+                raise ValueError(f"time {s.get('at')!r}: use 24-hour HH:MM")
+            step["at"] = f"{int(m.group(1)):02d}:{m.group(2)}"
+        do = s.get("do") or "look"
+        if do not in SCHEDULE_ACTIONS:
+            raise ValueError(f"unknown step {do!r}")
+        step["do"] = do
+        if do == "look":
+            look = looks.find(s.get("look"))
+            if not look or look["id"] == "off":
+                raise ValueError(f"no look {s.get('look')!r}")
+            step["look"] = look["id"]
+        if do == "white" and s.get("kelvin"):
+            step["kelvin"] = max(1500, min(9000, int(float(s["kelvin"]))))
+        if do in ("look", "white", "tonight", "resume") and s.get("brightness"):
+            step["brightness"] = max(1, min(100, int(float(s["brightness"]))))
+        steps.append(step)
+    if not steps:
+        raise ValueError("add at least one step")
+    out = {"name": name, "enabled": bool(body.get("enabled", True)), "days": days, "dates": dates, "steps": steps}
+    if body.get("id"):
+        out["id"] = str(body["id"])
+    return out
+
+
+class Scheduler:
+    """Runs the schedules kept in the state file. Each day, every enabled schedule that covers the
+    day adds its steps; a more specific schedule (dates beat days of the week, which beat every
+    day) takes over from the general ones between its first and last step (to the end of the day
+    if it has only one), so a Christmas Eve schedule doesn't have to repeat the sunrise "off"."""
+
+    GRACE = 180  # seconds: a step missed by up to this much (a restart) still runs
+
+    def __init__(self, engine, looks, state, lat=None, lon=None):
+        self.e, self.looks, self.state = engine, looks, state
+        self.lat, self.lon = lat, lon
+        self.on_change = lambda removed=None: None  # schedules or the next step changed (Home Assistant)
+        self.lock = threading.RLock()
+        self._last_summary = None
+
+    @property
+    def have_sun(self):
+        return self.lat is not None and self.lon is not None
+
+    @property
+    def schedules(self):
+        return self.state.data.setdefault("schedules", [])
+
+    # ---- times
+    def step_time(self, day, step):
+        import datetime
+        if step.get("sun"):
+            if not self.have_sun:
+                return None
+            rise, sset = sun_times(day, self.lat, self.lon)
+            base = rise if step["sun"] == "sunrise" else sset
+            return base + datetime.timedelta(minutes=step.get("offset", 0)) if base else None
+        h, m = (int(x) for x in step["at"].split(":"))
+        return datetime.datetime(day.year, day.month, day.day, h, m).astimezone()
+
+    @staticmethod
+    def covers(sched, day):
+        if sched.get("days") and day.weekday() not in sched["days"]:
+            return False
+        d = sched.get("dates")
+        if d:
+            md = f"{day.month:02d}-{day.day:02d}"
+            a, b = d["from"], d["to"]
+            if not (a <= md <= b if a <= b else md >= a or md <= b):
+                return False
+        return True
+
+    @staticmethod
+    def tier(sched):
+        return 2 if sched.get("dates") else 1 if sched.get("days") else 0
+
+    def plan(self, day):
+        """[(time, schedule, step index, step)] for the date, in time order, after overrides."""
+        import datetime
+        todays = []
+        for s in self.schedules:
+            if not s.get("enabled", True) or not self.covers(s, day):
+                continue
+            items = [(self.step_time(day, st), i, st) for i, st in enumerate(s["steps"])]
+            items = [x for x in items if x[0] is not None]
+            if items:
+                todays.append((s, items))
+        end_of_day = datetime.datetime(day.year, day.month, day.day, 23, 59, 59).astimezone()
+        windows = []
+        for s, items in todays:
+            times = [t for t, _, _ in items]
+            windows.append((self.tier(s), min(times), max(times) if len(times) > 1 else end_of_day))
+        out = []
+        for s, items in todays:
+            tier = self.tier(s)
+            for t, i, st in items:
+                if any(wt > tier and a <= t <= b for wt, a, b in windows):
+                    continue
+                out.append((t, s, i, st))
+        return sorted(out, key=lambda x: x[0])
+
+    def skipping(self, day):
+        return self.state.data.get("schedule_skip") == day.isoformat()
+
+    # ---- describing
+    def describe(self, step):
+        do = step["do"]
+        if do == "look":
+            look = self.looks.find(step.get("look"))
+            text = look["name"] if look else step.get("look", "?")
+        elif do == "white":
+            text = f"White {step.get('kelvin', self.e.white_k)} K"
+        else:
+            text = {"tonight": "Tonight's holiday look", "resume": "The last look", "off": "Off"}[do]
+        if step.get("brightness") and do != "off":
+            text += f" at {step['brightness']}%"
+        return text
+
+    @staticmethod
+    def clock(t):
+        return t.strftime("%I:%M %p").lstrip("0")
+
+    @staticmethod
+    def when_label(step):
+        if step.get("sun"):
+            off = step.get("offset", 0)
+            return step["sun"] + (f" {'+' if off > 0 else '−'} {abs(off)} min" if off else "")
+        h, m = (int(x) for x in step["at"].split(":"))
+        return f"{(h % 12) or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+
+    def upcoming(self, now=None, days=370):
+        """(time, schedule, step) of the next step to run, or None."""
+        import datetime
+        now = now or datetime.datetime.now().astimezone()
+        for k in range(days):
+            day = now.date() + datetime.timedelta(days=k)
+            if self.skipping(day):
+                continue
+            for t, s, _i, st in self.plan(day):
+                if t > now:
+                    return t, s, st
+        return None
+
+    def summary(self, now=None):
+        import datetime
+        now = now or datetime.datetime.now().astimezone()
+        nxt = self.upcoming(now)
+        if not nxt:
+            return "Nothing scheduled"
+        t, s, st = nxt
+        k = (t.date() - now.date()).days
+        day = "" if k == 0 else "Tomorrow " if k == 1 else t.strftime("%a ") if k < 7 else f"{t:%b} {t.day} "
+        sun = f" ({self.when_label(st)})" if st.get("sun") else ""
+        return f"{self.describe(st)}, {day}{self.clock(t)}{sun}"
+
+    # ---- running
+    def run_step(self, step, why="schedule"):
+        do = step["do"]
+        log.info("%s: %s", why, self.describe(step))
+        if do == "look":
+            look = self.looks.find(step.get("look"))
+            if not look:
+                log.warning("%s: look %s is gone", why, step.get("look"))
+                return False
+            ok = start_look(self.e, self.looks, look, manual=False)
+        elif do == "tonight":
+            _holiday, look = self.state.tonight(self.looks)
+            ok = start_look(self.e, self.looks, look, manual=False) if look else (self.e.resume() or set_white(self.e))
+        elif do == "resume":
+            ok = self.e.resume() or set_white(self.e)
+        elif do == "white":
+            return set_white(self.e, step.get("kelvin"), step.get("brightness"))
+        else:
+            return start_look(self.e, self.looks, self.looks.find("off"), manual=False)
+        if ok and step.get("brightness"):
+            set_level(self.e, step["brightness"])
+        return ok
+
+    def tick(self, now=None):
+        """Run the steps that are due. -> how many ran."""
+        import datetime
+        now = now or datetime.datetime.now().astimezone()
+        ran = 0
+        with self.lock:
+            day = now.date()
+            fired = [f for f in self.state.data.get("schedule_fired", []) if f.startswith(day.isoformat())]
+            due = []
+            if not self.skipping(day):
+                for t, s, i, st in self.plan(day):
+                    key = f"{day.isoformat()}|{s['id']}|{i}|{t.strftime('%H:%M')}"
+                    if t <= now and (now - t).total_seconds() <= self.GRACE and key not in fired:
+                        due.append((key, s, st))
+            for key, s, st in due:
+                fired.append(key)
+                self.state.data["schedule_fired"] = fired
+                self.state.save()
+                try:
+                    self.run_step(st, f"schedule {s['name']}")
+                    ran += 1
+                except Exception:
+                    log.exception("schedule %s", s["name"])
+        summary = self.summary(now)
+        if ran or summary != self._last_summary:
+            self._last_summary = summary
+            self.on_change()
+        return ran
+
+    def loop(self):
+        while True:
+            time.sleep(15)
+            try:
+                self.tick()
+            except Exception:
+                log.exception("scheduler")
+
+    def start(self):
+        threading.Thread(target=self.loop, name="scheduler", daemon=True).start()
+
+    # ---- changes
+    def save(self, body):
+        s = clean_schedule(body, self.looks, self.have_sun)
+        with self.lock:
+            scheds = self.schedules
+            old = next((x for x in scheds if x["id"] == s.get("id")), None) if s.get("id") else None
+            if old is None:
+                if len(scheds) >= MAX_SCHEDULES:
+                    raise ValueError(f"up to {MAX_SCHEDULES} schedules")
+                slug = re.sub(r"[^a-z0-9]+", "-", s["name"].lower()).strip("-")[:30] or "schedule"
+                sid, n = slug, 2
+                while any(x["id"] == sid for x in scheds):
+                    sid, n = f"{slug}-{n}", n + 1
+                s["id"] = sid
+                scheds.append(s)
+            else:
+                old.clear()
+                old.update(s)
+            self.state.save()
+        self._last_summary = None
+        self.on_change()
+        return s
+
+    def delete(self, sid):
+        with self.lock:
+            before = len(self.schedules)
+            self.state.data["schedules"] = [x for x in self.schedules if x["id"] != sid]
+            self.state.save()
+            gone = len(self.schedules) < before
+        if gone:
+            self._last_summary = None
+            self.on_change(removed=sid)
+        return gone
+
+    def enable(self, sid, on):
+        with self.lock:
+            s = next((x for x in self.schedules if x["id"] == sid), None)
+            if not s:
+                return None
+            s["enabled"] = bool(on)
+            self.state.save()
+        self._last_summary = None
+        self.on_change()
+        return s
+
+    def skip_today(self, on):
+        import datetime
+        with self.lock:
+            self.state.data["schedule_skip"] = datetime.date.today().isoformat() if on else None
+            self.state.save()
+        self._last_summary = None
+        self.on_change()
+
+    def as_json(self, now=None):
+        import datetime
+        now = now or datetime.datetime.now().astimezone()
+        day = now.date()
+        today = {(s["id"], i): t for t, s, i, _ in self.plan(day)}
+        out = []
+        for s in self.schedules:
+            steps = []
+            for i, st in enumerate(s["steps"]):
+                t = today.get((s["id"], i))
+                steps.append({**st, "label": self.describe(st), "when": self.when_label(st),
+                              "today": self.clock(t) if t else None})
+            out.append({**s, "steps": steps, "today": self.covers(s, day) and s.get("enabled", True)})
+        sun = None
+        if self.have_sun:
+            rise, sset = sun_times(day, self.lat, self.lon)
+            sun = {"sunrise": self.clock(rise) if rise else None, "sunset": self.clock(sset) if sset else None}
+        return {"list": out, "next": self.summary(now), "sun": sun, "skip_today": self.skipping(day),
+                "limits": {"schedules": MAX_SCHEDULES, "steps": MAX_STEPS}}
+
+
+def start_mqtt(engine, args, looks, state=None, sched=None):
     import paho.mqtt.client as mqtt
 
     base = args.topic.rstrip("/")
+    dev = {"identifiers": ["eave_fx"], "name": "Eave effects engine", "manufacturer": "self-hosted",
+           "model": "eave_fx", **({"configuration_url": args.public_url} if args.public_url else {})}
+    avail = {"availability_topic": base + "/status"}
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="eave-fx-%04x" % random.randint(0, 0xFFFF))
     if args.mqtt_user:
         client.username_pw_set(args.mqtt_user, args.mqtt_password)
@@ -1566,6 +1935,27 @@ def start_mqtt(engine, args, looks, state=None):
         client.publish(base + "/settings", json.dumps(st), retain=True)
 
     engine.on_settings = lambda st: engine.mqtt_ok and publish_settings(st)
+
+    def publish_schedules(removed=None):
+        """A switch per schedule, Skip today, and the next step as a sensor."""
+        if sched is None:
+            return
+        if removed:
+            client.publish(f"homeassistant/switch/eave_fx/sched_{removed.replace('-', '_')}/config", "", retain=True)
+            client.publish(f"{base}/schedule/{removed}", "", retain=True)
+        for sc in sched.schedules:
+            uid = sc["id"].replace("-", "_")
+            client.publish(f"homeassistant/switch/eave_fx/sched_{uid}/config", json.dumps({
+                "name": f"Schedule: {sc['name']}", "unique_id": f"eave_fx_sched_{uid}", "icon": "mdi:calendar-clock",
+                "command_topic": f"{base}/schedule/{sc['id']}/set", "state_topic": f"{base}/schedule/{sc['id']}",
+                "device": dev, **avail}), retain=True)
+            client.publish(f"{base}/schedule/{sc['id']}", "ON" if sc.get("enabled", True) else "OFF", retain=True)
+        import datetime
+        client.publish(base + "/schedule_skip", "ON" if sched.skipping(datetime.date.today()) else "OFF", retain=True)
+        client.publish(base + "/schedule_next", sched.summary(), retain=True)
+
+    if sched is not None:
+        sched.on_change = lambda removed=None: engine.mqtt_ok and publish_schedules(removed)
 
     def publish_state(cmd):
         client.publish(base + "/state", json.dumps(cmd), retain=True)
@@ -1620,6 +2010,9 @@ def start_mqtt(engine, args, looks, state=None):
         c.subscribe(base + "/white/set")
         c.subscribe(base + "/holiday/start")
         c.subscribe(base + "/resume")
+        if sched is not None:
+            c.subscribe(base + "/schedule/+/set")
+            c.subscribe(base + "/schedule_skip/set")
         for t in ("/light/set", "/speed/set", "/crossfade/set", "/dark/set", "/settings/set"):
             c.subscribe(base + t)
         if not restore["tried"] and engine.cmd is None and not engine.white_on:
@@ -1634,9 +2027,6 @@ def start_mqtt(engine, args, looks, state=None):
             restore["tried"] = True
             publish_state(engine.state_now())
         c.publish(base + "/status", "online", retain=True)
-        dev = {"identifiers": ["eave_fx"], "name": "Eave effects engine", "manufacturer": "self-hosted",
-               "model": "eave_fx", **({"configuration_url": args.public_url} if args.public_url else {})}
-        avail = {"availability_topic": base + "/status"}
         c.publish("homeassistant/binary_sensor/eave_fx/status/config", json.dumps({
             "name": "Status", "unique_id": "eave_fx_status", "device_class": "connectivity",
             "state_topic": base + "/status", "payload_on": "online", "payload_off": "offline",
@@ -1684,6 +2074,15 @@ def start_mqtt(engine, args, looks, state=None):
             "value_template": "{{ value_json.dark_text }}", "pattern": "^[0-9, ]*$", "max": 255,
             "entity_category": "config", "device": dev, **avail}), retain=True)
         publish_settings()
+        if sched is not None:
+            c.publish("homeassistant/sensor/eave_fx/schedule_next/config", json.dumps({
+                "name": "Next scheduled", "unique_id": "eave_fx_schedule_next", "icon": "mdi:calendar-arrow-right",
+                "state_topic": base + "/schedule_next", "device": dev, **avail}), retain=True)
+            c.publish("homeassistant/switch/eave_fx/schedule_skip/config", json.dumps({
+                "name": "Skip schedules today", "unique_id": "eave_fx_schedule_skip", "icon": "mdi:calendar-remove",
+                "command_topic": base + "/schedule_skip/set", "state_topic": base + "/schedule_skip",
+                "device": dev, **avail}), retain=True)
+            publish_schedules()
         if engine.mode == "direct":
             c.publish("homeassistant/number/eave_fx/brightness/config", json.dumps({
                 "name": "Brightness", "unique_id": "eave_fx_brightness", "icon": "mdi:brightness-6",
@@ -1723,6 +2122,14 @@ def start_mqtt(engine, args, looks, state=None):
                         engine.handle(prev)
                     else:
                         publish_state(engine.state_now())
+                return
+            if sched is not None and msg.topic == base + "/schedule_skip/set":
+                sched.skip_today(text.strip().upper() == "ON")
+                return
+            if sched is not None and msg.topic.startswith(base + "/schedule/") and msg.topic.endswith("/set"):
+                sid = msg.topic[len(base + "/schedule/"):-len("/set")]
+                if sched.enable(sid, text.strip().upper() == "ON") is None:
+                    publish_schedules(removed=sid)  # a schedule that's gone: clear its switch
                 return
             if msg.topic.endswith("/look/set"):
                 look = looks.find(text)
@@ -1830,8 +2237,9 @@ class Widget:
     """Serves the status widget (dashboard.json) and the web page. Look buttons start looks the
     same way the Look select does (start_look: here, or through Home Assistant)."""
 
-    def __init__(self, engine, looks, links=None, public_url="", state=None):
+    def __init__(self, engine, looks, links=None, public_url="", state=None, sched=None):
         self.state = state or State()
+        self.sched = sched
         self.public_url = public_url
         self.e = engine
         self.looks = looks
@@ -2039,6 +2447,36 @@ class Widget:
         self._power = (0.0, None)
         return 200, f"Back to {self.e.label(self.e.last_on)}."
 
+    def save_schedule(self, body):
+        if not self.sched:
+            return 503, "Schedules are off."
+        s = self.sched.save(body)
+        return 200, f"Saved {s['name']}."
+
+    def schedule_action(self, sid, action, q):
+        if not self.sched:
+            return 503, "Schedules are off."
+        if action == "delete":
+            return (200, "Deleted.") if self.sched.delete(sid) else (404, "No such schedule.")
+        if action == "enable":
+            s = self.sched.enable(sid, q.get("on", "1") not in ("0", "false", "off"))
+            return (200, f"{s['name']} is {'on' if s['enabled'] else 'off'}.") if s else (404, "No such schedule.")
+        if action == "run":  # try one step now
+            s = next((x for x in self.sched.schedules if x["id"] == sid), None)
+            i = int(q.get("step", "0"))
+            if not s or not 0 <= i < len(s["steps"]):
+                return 404, "No such step."
+            self.sched.run_step(s["steps"][i], "try step")
+            self._power = (0.0, None)
+            return 200, f"Trying: {self.sched.describe(s['steps'][i])}."
+        return 404, "not found"
+
+    def skip_today(self, on):
+        if not self.sched:
+            return 503, "Schedules are off."
+        self.sched.skip_today(on)
+        return 200, "Skipping the schedules today." if on else "Schedules are back on today."
+
     def looks_json(self):
         # The page has White and Off buttons up top, so the built-in looks don't get a tab or tiles.
         groups = []
@@ -2059,7 +2497,8 @@ class Widget:
         return {"favorites": favs, "groups": groups, "effects": EFFECT_INFO, "settings": settings,
                 "limits": {"colors": MAX_CUSTOM_COLORS, "speed": MAX_SPEED, "block": MAX_BLOCK},
                 "stars": list(self.state.data["stars"]), "picks": dict(self.state.data["picks"]),
-                "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None}
+                "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None,
+                "schedules": self.sched.as_json() if self.sched else None}
 
 
 PAGE = r"""<!doctype html>
@@ -2175,9 +2614,29 @@ main.wrap{padding-top:18px;padding-bottom:48px}
 .z.dark{background:repeating-linear-gradient(45deg,#000,#000 4px,#1a1a1a 4px,#1a1a1a 8px);color:#bbb}
 .z.dark i{opacity:0}
 .sets{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px;align-items:start}
+/* Schedules */
+.nextup .big{font-size:20px;font-weight:650;margin:0}
+.scheds{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
+.sched.off{opacity:.6}
+.tag{font-size:12px;font-weight:600;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:2px 8px}
+.steps{display:grid;gap:6px}
+.step{display:flex;align-items:center;gap:10px;border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:6px 6px 6px 10px;font-size:14px}
+.step .when{min-width:96px;font-weight:600;font-variant-numeric:tabular-nums}.step .when small{display:block;font-weight:400;color:var(--muted);font-size:12px}
+.step .what{display:flex;align-items:center;gap:6px}.step .what .mdi{color:var(--muted)}
+.step .grow,.estep .grow{flex:1}
+.btn.ghost{background:none;border-color:transparent}.btn.ghost:hover{border-color:var(--line)}
+.editor{max-width:860px}
+.fld{display:grid;gap:8px}.fld>span:first-child{font-size:13px;color:var(--muted);font-weight:600}
+.inp{background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:9px;padding:7px 9px;font:inherit;min-width:0}
+.inp.num{width:78px}
+select.inp{max-width:100%}
+.esteps{display:grid;gap:8px}
+.estep select.grow{flex:1;min-width:160px}
+.estep{display:flex;flex-wrap:wrap;align-items:center;gap:8px;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:8px}
+.row.tight{gap:4px;flex-wrap:nowrap}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006;z-index:9}
 .toast.show{opacity:1}
-@media (max-width:860px){.ed{grid-template-columns:1fr}.stick{position:static}}
+@media (max-width:860px){.ed{grid-template-columns:1fr}.stick{position:static}.scheds{grid-template-columns:1fr}}
 @media (max-width:640px){header{position:static}.controls{grid-template-columns:1fr 1fr}nav.views a span{display:none}nav.views{justify-content:space-around}.zones{grid-template-columns:repeat(10,1fr)}}
 @media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}}
 </style></head><body>
@@ -2194,6 +2653,7 @@ main.wrap{padding-top:18px;padding-bottom:48px}
     <a href="#looks" data-view="looks"><i class="mdi mdi-view-grid-outline"></i><span>Looks</span></a>
     <a href="#create" data-view="create"><i class="mdi mdi-tune-variant"></i><span>Create</span></a>
     <a href="#mine" data-view="mine"><i class="mdi mdi-bookmark-multiple-outline"></i><span>My looks</span></a>
+    <a href="#schedules" data-view="schedules"><i class="mdi mdi-calendar-clock"></i><span>Schedules</span></a>
     <a href="#settings" data-view="settings"><i class="mdi mdi-cog-outline"></i><span>Settings</span></a>
   </nav>
 </div></header>
@@ -2201,6 +2661,7 @@ main.wrap{padding-top:18px;padding-bottom:48px}
   <section class="view" id="v-looks"><div class="chips scroll" id="groups" role="tablist"></div><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div><p class="hint" id="hint"></p></section>
   <section class="view" id="v-create" hidden></section>
   <section class="view" id="v-mine" hidden></section>
+  <section class="view" id="v-schedules" hidden></section>
   <section class="view" id="v-settings" hidden></section>
 </main>
 <div class="toast" id="toast" role="status"></div>
@@ -2235,13 +2696,13 @@ function mixHex(a,b,f){const x=rgb(a),y=rgb(b);return hexRgb(x.map((v,i)=>v+(y[i
 function colorName(c){return c==="white"?"Soft white":typeof c==="number"?c+" K white":c.toUpperCase()}
 function dark(c){const h=hexOf(c),a=rgb(h);return (a[0]*299+a[1]*587+a[2]*114)/1000<140}
 // ---- routing (separate pages)
-const VIEWS=["looks","create","mine","settings"];
+const VIEWS=["looks","create","mine","schedules","settings"];
 function route(){const h=decodeURIComponent(location.hash.slice(1)),[v,...rest]=h.split("/");
   view=VIEWS.includes(v)?v:"looks";if(view==="looks"&&rest.length)group=rest.join("/");
   document.querySelectorAll("nav.views a").forEach(a=>a.setAttribute("aria-current",a.dataset.view===view?"page":"false"));
   VIEWS.forEach(n=>$("v-"+n).hidden=n!==view);
   if(!data)return;
-  if(view==="looks")renderLooks();else if(view==="create")renderCreate();else if(view==="mine")renderMine();else renderSettings()}
+  if(view==="looks")renderLooks();else if(view==="create")renderCreate();else if(view==="mine")renderMine();else if(view==="schedules")renderSchedules(rest);else renderSettings()}
 window.addEventListener("hashchange",route);
 // ---- Looks
 function groupNames(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
@@ -2389,6 +2850,80 @@ function renderMine(){
   const gr=el("div","grid");list.forEach(l=>{const t=tile(l,{mine:true});const d=el("button","corner");d.style.cssText="top:auto;bottom:10px;right:4px";d.title="Delete";d.setAttribute("aria-label","Delete "+l.name);d.append(icon("mdi-delete-outline"));
     d.onclick=async ev=>{ev.stopPropagation();if(!confirm("Delete "+l.name+"?"))return;if(await act("mylooks/"+encodeURIComponent(l.id)+"/delete")){await loadLooks();renderMine()}};t.append(d);gr.append(t)});
   root.replaceChildren(head,gr)}
+// ---- Schedules
+const DAYS=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],MONTHS=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const DOS=[["look","A look"],["tonight","Tonight's holiday look (or the last look)"],["resume","The last look"],["white","White"],["off","Off"]];
+let sed=null;
+function mdLabel(md){const [m,d]=md.split("-").map(Number);return MONTHS[m-1]+" "+d}
+function runsOn(s){if(s.dates)return s.dates.from===s.dates.to?mdLabel(s.dates.from):mdLabel(s.dates.from)+" – "+mdLabel(s.dates.to);
+  if(s.days&&s.days.length&&s.days.length<7){const d=s.days.slice().sort();if(d.join()==="0,1,2,3,4")return "Weekdays";if(d.join()==="5,6")return "Weekends";return d.map(i=>DAYS[i]).join(", ")}return "Every day"}
+function newSched(){return {name:"",enabled:true,days:[],dates:null,steps:[{sun:"sunset",offset:0,do:"tonight"},{at:"23:00",do:"off"}]}}
+function schedSwitch(label,on,fn){const l=el("label","switch"),i=el("input");i.type="checkbox";i.checked=on;i.onchange=()=>fn(i.checked,i);l.append(i,label);return l}
+function renderSchedules(rest){
+  const root=$("v-schedules"),S=data.schedules;
+  if(!S){root.replaceChildren(el("div","empty","Schedules aren't available from this engine."));return}
+  if(rest&&rest[0]==="edit"){return renderSchedEditor(rest[1])}
+  sed=null;
+  const top=el("div","card nextup");const h=el("h3");h.append(icon("mdi-calendar-arrow-right"),"Up next",el("span","sp"));
+  h.append(schedSwitch("Skip today",S.skip_today,async(on,i)=>{if(!await act("schedules/skip?on="+(on?1:0)))i.checked=!on;else{await loadLooks();renderSchedules()}}));
+  top.append(h,el("p","big",S.skip_today?"Skipping today. "+S.next:S.next));
+  if(S.sun)top.append(el("p","muted","Today: sunset "+S.sun.sunset+" · sunrise "+S.sun.sunrise));
+  else top.append(el("p","muted","Sunrise and sunset need the house's location (FX_LATITUDE and FX_LONGITUDE). Clock times work."));
+  const head=el("div","row");head.style.margin="18px 0 12px";
+  head.append(el("p","muted","Each schedule runs its steps on its days. A schedule for certain dates takes over from the everyday one between its first and last step, so holidays only need the evening they change."),el("span","grow"),
+    btn("New schedule","mdi-plus","primary small",()=>{sed=newSched();location.hash="schedules/edit/new"}));
+  const list=el("div","scheds");
+  if(!S.list.length){const em=el("div","empty");em.append(el("p",null,"No schedules yet."),el("p","muted","Make one like “Every night: tonight's look at sunset, off at 11 PM”."));list.append(em)}
+  S.list.forEach(s=>{const c=el("div","card sched"+(s.enabled?"":" off"));const hh=el("h3");hh.append(icon(s.dates?"mdi-calendar-star":"mdi-calendar-clock"),s.name,el("span","tag",runsOn(s)),el("span","sp"));
+    hh.append(schedSwitch("",s.enabled,async(on,i)=>{if(!await act("schedules/"+encodeURIComponent(s.id)+"/enable?on="+(on?1:0)))i.checked=!on;else{await loadLooks();renderSchedules()}}));
+    const steps=el("div","steps");s.steps.forEach((st,i)=>{const r=el("div","step"),w=el("span","when",st.when);if(st.today&&st.sun)w.append(el("small",null,"today "+st.today));
+      const t=el("span","what");t.append(icon(st.do==="off"?"mdi-power":st.do==="white"?"mdi-lightbulb-outline":st.do==="look"?"mdi-palette":"mdi-restore"),st.label);
+      const tr=btn("","mdi-play","small ghost",()=>act("schedules/"+encodeURIComponent(s.id)+"/run?step="+i));tr.title="Try this step now";tr.setAttribute("aria-label","Try "+st.label+" now");
+      r.append(w,t,el("span","grow"),tr);steps.append(r)});
+    const ft=el("div","row");if(!s.today&&s.enabled)ft.append(el("span","muted","Not today"));ft.append(el("span","grow"),
+      btn("Edit","mdi-pencil-outline","small",()=>{sed=JSON.parse(JSON.stringify(s));location.hash="schedules/edit/"+s.id}),
+      btn("Delete","mdi-delete-outline","small",async()=>{if(confirm("Delete "+s.name+"?")&&await act("schedules/"+encodeURIComponent(s.id)+"/delete")){await loadLooks();renderSchedules()}}));
+    c.append(hh,steps,ft);list.append(c)});
+  root.replaceChildren(top,head,list)}
+function lookOptions(sel,cur){const og=[];data.groups.forEach(g=>{const o=el("optgroup");o.label=g.name;g.looks.forEach(l=>{if(l.id==="off")return;const op=el("option",null,l.name);op.value=l.id;if(l.id===cur)op.selected=true;o.append(op)});if(o.children.length)og.push(o)});sel.replaceChildren(...og)}
+function field(label,input){const f=el("label","fld");f.append(el("span",null,label),input);return f}
+function renderSchedEditor(id){
+  const root=$("v-schedules"),S=data.schedules;
+  if(!sed){const s=S.list.find(x=>x.id===id);sed=s?JSON.parse(JSON.stringify(s)):newSched()}
+  const s=sed,c=el("div","card editor");const h=el("h3");h.append(icon("mdi-calendar-edit"),s.id?"Edit schedule":"New schedule",el("span","sp"));c.append(h);
+  const nm=el("input","namein");nm.placeholder="Name, like Every night or Christmas Eve";nm.value=s.name||"";nm.maxLength=40;nm.oninput=()=>s.name=nm.value;c.append(field("Name",nm));
+  // runs on
+  const mode=s.dates?"dates":(s.days&&s.days.length?"days":"every");const modes=el("div","chips");
+  [["every","Every day"],["days","Days of the week"],["dates","Dates"]].forEach(([k,l])=>{const b=el("button","chip",l);b.setAttribute("aria-pressed",k===mode);b.onclick=()=>{if(k==="every"){s.days=[];s.dates=null}else if(k==="days"){s.dates=null;if(!s.days.length)s.days=[4,5]}else{s.days=[];s.dates=s.dates||{from:"12-24",to:"12-24"}}renderSchedEditor()};modes.append(b)});
+  const runs=el("div","fld");runs.append(el("span",null,"Runs on"),modes);
+  if(mode==="days"){const dc=el("div","chips");DAYS.forEach((d,i)=>{const b=el("button","chip",d);b.setAttribute("aria-pressed",s.days.includes(i));b.onclick=()=>{s.days=s.days.includes(i)?s.days.filter(x=>x!==i):s.days.concat(i);if(!s.days.length)s.days=[i];renderSchedEditor()};dc.append(b)});runs.append(dc)}
+  if(mode==="dates"){const dr=el("div","row");const pick=(key)=>{const [m,d]=s.dates[key].split("-").map(Number);const ms=el("select","inp");MONTHS.forEach((n,i)=>{const o=el("option",null,n);o.value=i+1;if(i+1===m)o.selected=true;ms.append(o)});
+      const ds=el("input","inp num");ds.type="number";ds.min=1;ds.max=31;ds.value=d;const upd=()=>{s.dates[key]=String(ms.value).padStart(2,"0")+"-"+String(Math.max(1,Math.min(31,+ds.value||1))).padStart(2,"0")};ms.onchange=upd;ds.onchange=upd;const g=el("span","row");g.append(ms,ds);return g};
+    dr.append(el("span","muted","From"),pick("from"),el("span","muted","to"),pick("to"));runs.append(dr,el("p","muted","Every year. Use the same date twice for one day; Dec 20 to Jan 5 crosses New Year."))}
+  c.append(runs);
+  // steps
+  const sh=el("div","fld");sh.append(el("span",null,"Steps (they run in time order)"));const box=el("div","esteps");
+  s.steps.forEach((st,i)=>{const r=el("div","estep");
+    const kind=el("select","inp");[["at","At a time"],["sunset","Sunset"],["sunrise","Sunrise"]].forEach(([k,l])=>{const o=el("option",null,l);o.value=k;if((st.sun||"at")===k)o.selected=true;kind.append(o)});
+    if(!S.sun)[...kind.options].forEach(o=>{if(o.value!=="at")o.disabled=true});
+    kind.onchange=()=>{if(kind.value==="at"){delete st.sun;delete st.offset;st.at=st.at||"18:00"}else{delete st.at;st.sun=kind.value;st.offset=st.offset||0}renderSchedEditor()};
+    r.append(kind);
+    if(st.sun){const off=el("input","inp num");off.type="number";off.step=5;off.min=-180;off.max=180;off.value=st.offset||0;off.title="Minutes before (−) or after (+)";off.onchange=()=>st.offset=+off.value||0;const g=el("span","row tight");g.append(off,el("span","muted","min ±"));r.append(g)}
+    else{const t=el("input","inp");t.type="time";t.value=st.at||"18:00";t.onchange=()=>st.at=t.value;r.append(t)}
+    const what=el("select","inp");DOS.forEach(([k,l])=>{const o=el("option",null,l);o.value=k;if(st.do===k)o.selected=true;what.append(o)});
+    what.onchange=()=>{st.do=what.value;if(st.do==="look"&&!st.look)st.look=(allLooks().find(l=>l.id!=="off")||{}).id;renderSchedEditor()};r.append(what);
+    if(st.do==="look"){const ls=el("select","inp grow");lookOptions(ls,st.look);if(!st.look)st.look=ls.value;ls.onchange=()=>st.look=ls.value;r.append(ls)}
+    if(st.do==="white"){const k=el("input","inp num");k.type="number";k.min=1500;k.max=9000;k.step=100;k.placeholder=String(data.settings.white_k);k.value=st.kelvin||"";k.onchange=()=>{st.kelvin=+k.value||undefined};const g=el("span","row tight");g.append(k,el("span","muted","K"));r.append(g)}
+    if(st.do!=="off"){const b=el("input","inp num");b.type="number";b.min=1;b.max=100;b.placeholder="—";b.value=st.brightness||"";b.title="Brightness % (blank: the look's own)";b.onchange=()=>{st.brightness=+b.value||undefined};const g=el("span","row tight");g.append(b,el("span","muted","%"));r.append(g)}
+    const rm=btn("","mdi-close","small ghost",()=>{s.steps.splice(i,1);renderSchedEditor()});rm.title="Remove step";rm.setAttribute("aria-label","Remove step");rm.disabled=s.steps.length<2;r.append(el("span","grow"),rm);
+    box.append(r)});
+  const add=el("button","add");add.append(icon("mdi-plus"),"Add a step");add.disabled=s.steps.length>=(S.limits||{}).steps;add.onclick=()=>{s.steps.push({at:"22:00",do:"off"});renderSchedEditor()};
+  sh.append(box,add,el("p","muted","Brightness is optional (blank keeps the look's own). Tonight's holiday look falls back to the last look on ordinary nights."));c.append(sh);
+  const ft=el("div","row");ft.append(schedSwitch("On",s.enabled!==false,on=>s.enabled=on),el("span","grow"),btn("Cancel",null,"small",()=>{sed=null;location.hash="schedules"}),
+    btn("Save schedule","mdi-content-save-outline","primary small",async()=>{if(!(s.name||"").trim()){toast("Give the schedule a name");nm.focus();return}
+      const body={id:s.id,name:s.name,enabled:s.enabled!==false,days:s.days||[],dates:s.dates,steps:s.steps.map(st=>{const o={do:st.do};if(st.sun){o.sun=st.sun;o.offset=st.offset||0}else o.at=st.at;["look","kelvin","brightness"].forEach(k=>{if(st[k])o[k]=st[k]});return o})};
+      if(await act("schedules",body)){sed=null;await loadLooks();location.hash="schedules"}}));
+  c.append(ft);root.replaceChildren(c)}
 // ---- Settings
 let pendingDark=null;
 function renderSettings(){
@@ -2508,6 +3043,16 @@ def start_http(widget, port, action_hosts):
                     code, msg = {"/tweak": widget.tweak, "/mylooks": widget.save_mine, "/settings": widget.settings}[path](body)
                 elif path.startswith("/mylooks/") and path.endswith("/delete"):
                     code, msg = widget.delete_mine(path[len("/mylooks/"):-len("/delete")])
+                elif path == "/schedules":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 16384:
+                        raise ValueError("body too large")
+                    code, msg = widget.save_schedule(json.loads(self.rfile.read(n) or b"{}"))
+                elif path == "/schedules/skip":
+                    code, msg = widget.skip_today(q.get("on", "1") not in ("0", "false", "off"))
+                elif path.startswith("/schedules/") and path.count("/") == 3:
+                    _, _, sid, action = path.split("/")
+                    code, msg = widget.schedule_action(sid, action, q)
                 elif path == "/resume":
                     code, msg = widget.resume()
                 elif path == "/tonight":
@@ -2574,6 +3119,10 @@ def main():
                    help="file for stars, pick counts and recent holiday nights (env FX_STATE)")
     p.add_argument("--links", default=env("FX_LINKS", ""),
                    help='widget links as JSON, e.g. [{"label": "Eaves", "url": "https://..."}]')
+    p.add_argument("--latitude", type=float, default=float(env("FX_LATITUDE")) if env("FX_LATITUDE") else None,
+                   help="the house's latitude, for sunrise and sunset in schedules (env FX_LATITUDE)")
+    p.add_argument("--longitude", type=float, default=float(env("FX_LONGITUDE")) if env("FX_LONGITUDE") else None,
+                   help="the house's longitude, west is negative (env FX_LONGITUDE)")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args()
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
@@ -2601,6 +3150,7 @@ def main():
         engine.apply_settings(state.data["settings"])  # saved from the web page; beats the env defaults
     engine.last_on = state.data.get("last_on")
     engine.on_last = state.set_last_on
+    sched = Scheduler(engine, looks, state, a.latitude, a.longitude)
 
     async def runner():
         task = asyncio.create_task(engine.run())
@@ -2614,7 +3164,7 @@ def main():
             task.cancel()
             return
         if a.mqtt_host:
-            start_mqtt(engine, a, looks, state)
+            start_mqtt(engine, a, looks, state, sched)
         elif a.mode == "homeassistant":
             p.error("homeassistant mode needs MQTT (--mqtt-host / MQTT_HOST)")
         else:
@@ -2622,9 +3172,13 @@ def main():
         if a.http_port:
             links = json.loads(a.links) if a.links.strip() else []
             hosts = {h.strip() for h in a.action_hosts.split(",") if h.strip()}
-            start_http(Widget(engine, looks, links, a.public_url, state), a.http_port, hosts)
+            start_http(Widget(engine, looks, links, a.public_url, state, sched), a.http_port, hosts)
         elif not a.mqtt_host:
             p.error("nothing to do: set MQTT_HOST and/or FX_HTTP_PORT")
+        if not a.test:
+            sched.start()
+            log.info("schedules: %d, next: %s%s", len(sched.schedules), sched.summary(),
+                     "" if sched.have_sun else " (no FX_LATITUDE/FX_LONGITUDE: clock times only)")
         await task
 
     try:

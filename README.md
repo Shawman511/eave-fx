@@ -40,6 +40,11 @@ zones). The light fades between frames, so motion looks smooth.
   presets, direction, bulbs per color (1-20) and how much the colors blend into each other.
 - **My looks**: name what you made and save it; saved looks sit with the built-in ones (star them,
   start them from Home Assistant).
+- **Schedules**: "Every night: tonight's holiday look at sunset, off at sunrise", "Weekends: warm white
+  at 10 PM", "Christmas Eve: candy cane at 5, white at 11:30". Steps at a clock time or at sunrise/sunset
+  (± minutes, worked out for your location), each starting a look, tonight's holiday look, the last look,
+  White or Off, with an optional brightness. A schedule for certain dates takes over from the everyday one
+  for its evening only. Skip today, try a step now, and a switch per schedule in Home Assistant.
 - **Settings on the page**: tap bulbs to make them always-dark, set the fade between looks, the
   starting brightness and the White warmth. Kept in the state file, so they survive restarts.
 - **Dark zones** stay dark in every effect.
@@ -182,7 +187,8 @@ command-line flag (`python eave_fx.py --help`).
 | `FX_HTTP_PORT` | `8787` | Web page and widget (0 = off) |
 | `FX_HTTP_ACTION_HOSTS` | anyone | IPs allowed to press look buttons, e.g. your reverse proxy |
 | `FX_PUBLIC_URL` | | Link to the web page, shown in Home Assistant and the widget |
-| `FX_STATE` | `/data/state.json` | Stars, pick counts, recent holiday nights, My looks, the last look and the Settings page (the compose file keeps `/data` in a volume) |
+| `FX_LATITUDE`, `FX_LONGITUDE` | | The house's location, for sunrise and sunset in schedules (clock times work without) |
+| `FX_STATE` | `/data/state.json` | Stars, pick counts, recent holiday nights, My looks, schedules, the last look and the Settings page (the compose file keeps `/data` in a volume) |
 
 Dark zones, fade, brightness and White warmth set on the Settings page are saved in `FX_STATE` and
 take over from `FX_DARK`, `FX_CROSSFADE`, `FX_BRIGHTNESS` and `FX_WHITE_K`.
@@ -196,6 +202,7 @@ take over from `FX_DARK`, `FX_CROSSFADE`, `FX_BRIGHTNESS` and `FX_WHITE_K`.
 | `white/set` | `{"kelvin": 2700, "brightness": 80}` |
 | `holiday/start` | Start tonight's holiday look (for a sunset automation; not counted as a pick) |
 | `resume` | Back on with the last look or white that was on (after a person spotlight, or at sunset) |
+| `schedule/<id>/set`, `schedule_skip/set` | `ON`/`OFF`: a schedule (one switch each in Home Assistant), or skip the schedules today. `schedule_next` is the next step, e.g. `Off, Tomorrow 7:12 AM (sunrise)` |
 | `light/set` | The Home Assistant light (JSON schema): `{"state": "ON", "brightness": 60, "effect": "Candy cane chase"}` |
 | `speed/set`, `crossfade/set`, `dark/set` | Live speed (0.05-10), fade seconds, always-dark zones (`22, 30`) |
 | `settings/set` | `{"dark": [22, 30], "crossfade": 1, "white_k": 2700, "brightness": 80}` (retained state on `settings`) |
@@ -218,6 +225,8 @@ take over from `FX_DARK`, `FX_CROSSFADE`, `FX_BRIGHTNESS` and `FX_WHITE_K`.
 | `POST /mylooks` | Save to My looks (JSON as `/custom` plus `name`; the same name replaces it). `POST /mylooks/<id>/delete` removes one |
 | `POST /settings` | JSON: `dark` (zone list), `crossfade` (seconds), `white_k`, `brightness` |
 | `POST /resume` | Back on with the last look or white that was on |
+| `POST /schedules` | Save a schedule. JSON: `name`, `days` (0 = Monday; empty = every day) or `dates` (`{"from": "12-24", "to": "12-24"}`), `steps` (`{"at": "23:00"}` or `{"sun": "sunset", "offset": -15}`, plus `do`: `look` (with `look` id), `tonight`, `resume`, `white` (`kelvin`), `off`; optional `brightness`), `enabled`; give `id` to edit one |
+| `POST /schedules/<id>/enable?on=0`, `/schedules/<id>/delete`, `/schedules/<id>/run?step=0`, `/schedules/skip?on=1` | Turn one off, delete it, try a step now, skip today |
 | `POST /tonight` | Back to tonight's holiday look after picking another one (not counted as a pick) |
 | `POST /stars/<id>` | Star or unstar a look |
 | `POST /white?kelvin=2700&brightness=80` | Plain white |

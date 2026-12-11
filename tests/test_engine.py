@@ -393,7 +393,7 @@ class FakeMQTT:
         return lambda *a, **kw: None
 
 
-def fake_mqtt(monkeypatch, e, tmp_path):
+def fake_mqtt(monkeypatch, e, tmp_path, sched=None):
     import types
     mod = types.ModuleType("paho.mqtt.client")
     mod.Client = FakeMQTT
@@ -405,7 +405,10 @@ def fake_mqtt(monkeypatch, e, tmp_path):
     monkeypatch.setitem(sys.modules, "paho.mqtt.client", mod)
     args = types.SimpleNamespace(topic="eaves/fx", mqtt_user="", mqtt_password="", mqtt_host="h", mqtt_port=1883,
                                  public_url="")
-    c = fx.start_mqtt(e, args, fx.Looks(LOOKS), fx.State(str(tmp_path / "s.json")))
+    if sched is not None:
+        c = fx.start_mqtt(e, args, sched.looks, sched.state, sched)
+    else:
+        c = fx.start_mqtt(e, args, fx.Looks(LOOKS), fx.State(str(tmp_path / "s.json")))
     ok = types.SimpleNamespace(is_failure=False)
     return c, lambda: c.on_connect(c, None, None, ok, None)
 
@@ -693,3 +696,152 @@ def test_home_assistant_gets_the_engines_controls(monkeypatch, tmp_path):
     assert e.dark == {1, 2, 3}, "a Home Assistant script's dark list doesn't override the engine's"
     light = json.loads([p for t, p in c.pubs if t == "eaves/fx/light"][-1])
     assert light["state"] == "ON"
+
+
+# ---- schedules
+
+TYLER = (32.30, -95.29)  # a city in Texas; Home Assistant gave 7:12 / 5:16 PM CST for this day
+
+
+@pytest.fixture(autouse=True)
+def central_time(request, monkeypatch):
+    """Schedules run in the house's time zone (the container's TZ)."""
+    if "sched" not in request.node.name and "sun" not in request.node.name:
+        yield
+        return
+    monkeypatch.setenv("TZ", "America/Chicago")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def local(y, mo, d, h, mi):
+    return datetime.datetime(y, mo, d, h, mi).astimezone()
+
+
+def make_sched(tmp_path, e=None):
+    e = e or quiet(engine(crossfade=0))
+    e.white_fade = 0
+    looks = fx.Looks(LOOKS)
+    return fx.Scheduler(e, looks, fx.State(str(tmp_path / "s.json")), *TYLER)
+
+
+EVERY_NIGHT = {"name": "Every night", "steps": [{"sun": "sunset", "do": "tonight"}, {"at": "23:00", "do": "off"},
+                                                {"sun": "sunrise", "do": "off"}]}
+XMAS_EVE = {"name": "Christmas Eve", "dates": {"from": "12-24", "to": "12-24"},
+            "steps": [{"at": "17:00", "do": "look", "look": "candy_cane_chase", "brightness": 70},
+                      {"at": "23:30", "do": "white", "kelvin": 2400}]}
+
+
+def test_sunrise_and_sunset_match_the_almanac():
+    utc = datetime.timezone.utc
+    rise, sset = fx.sun_times(datetime.date(2026, 12, 11), *TYLER)
+    want_rise = datetime.datetime(2026, 12, 11, 13, 12, tzinfo=utc)
+    want_set = datetime.datetime(2026, 12, 11, 23, 16, tzinfo=utc)
+    assert abs((rise - want_rise).total_seconds()) < 180 and abs((sset - want_set).total_seconds()) < 180
+    summer = fx.sun_times(datetime.date(2026, 6, 21), *TYLER)
+    assert (summer[1] - summer[0]).total_seconds() / 3600 > 14, "long summer days"
+    assert fx.sun_times(datetime.date(2026, 6, 21), 78.2, 15.6) == (None, None), "midnight sun: no sunset"
+
+
+def test_sched_input_is_checked():
+    looks = fx.Looks(LOOKS)
+    for bad, word in [({"steps": [{"at": "18:00", "do": "off"}]}, "name"), ({"name": "x", "steps": []}, "step"),
+                      ({"name": "x", "steps": [{"at": "25:00", "do": "off"}]}, "time"),
+                      ({"name": "x", "steps": [{"at": "18:00", "do": "look", "look": "nope"}]}, "look"),
+                      ({"name": "x", "steps": [{"at": "18:00", "do": "dance"}]}, "dance"),
+                      ({"name": "x", "dates": {"from": "13-01"}, "steps": [{"at": "18:00", "do": "off"}]}, "MM-DD")]:
+        with pytest.raises(ValueError, match=word):
+            fx.clean_schedule(bad, looks)
+    with pytest.raises(ValueError, match="location"):
+        fx.clean_schedule(EVERY_NIGHT, looks, have_sun=False)
+    extra = [{"sun": "sunset", "offset": -999, "do": "resume"}]
+    s = fx.clean_schedule({**XMAS_EVE, "steps": XMAS_EVE["steps"] + extra}, looks)
+    assert s["steps"][2]["offset"] == -180 and s["dates"] == {"from": "12-24", "to": "12-24"}
+
+
+def test_sched_dated_one_takes_over_the_evening_but_keeps_the_sunrise(tmp_path):
+    sc = make_sched(tmp_path)
+    every, eve = sc.save(EVERY_NIGHT), sc.save(XMAS_EVE)
+    assert every["id"] == "every-night" and eve["id"] == "christmas-eve"
+    plain = [(s["id"], st["do"]) for _t, s, _i, st in sc.plan(datetime.date(2026, 12, 23))]
+    assert plain == [("every-night", "off"), ("every-night", "tonight"), ("every-night", "off")]
+    eve_plan = [(t.strftime("%H:%M"), s["id"], st["do"]) for t, s, _i, st in sc.plan(datetime.date(2026, 12, 24))]
+    want = [("every-night", "off"), ("christmas-eve", "look"), ("christmas-eve", "white")]
+    assert [x[1:] for x in eve_plan] == want, eve_plan
+    assert sc.covers({"dates": {"from": "12-20", "to": "01-05"}}, datetime.date(2027, 1, 2)), "ranges cross New Year"
+    assert not sc.covers({"days": [5, 6]}, datetime.date(2026, 12, 23)), "a Wednesday isn't a weekend"
+
+
+def test_sched_steps_run_once_on_time(tmp_path):
+    sc = make_sched(tmp_path)
+    sc.save(XMAS_EVE)
+    e = sc.e
+    assert sc.tick(local(2026, 12, 24, 16, 59)) == 0
+    assert sc.tick(local(2026, 12, 24, 17, 1)) == 1
+    assert e.cmd["name"] == "Candy cane chase" and e.cmd["brightness"] == 70
+    assert sc.tick(local(2026, 12, 24, 17, 1)) == 0, "only once"
+    again = fx.Scheduler(e, sc.looks, fx.State(str(tmp_path / "s.json")), *TYLER)
+    assert again.tick(local(2026, 12, 24, 17, 2)) == 0, "not again after a restart"
+    assert sc.tick(local(2026, 12, 24, 23, 45)) == 0, "too late (engine was down): skipped"
+    assert sc.summary(local(2026, 12, 24, 12, 0)) == "Candy cane chase at 70%, 5:00 PM"
+    assert sc.summary(local(2026, 12, 24, 23, 40)) == "Candy cane chase at 70%, Dec 24 5:00 PM", "next year"
+    sc.enable("christmas-eve", False)
+    assert sc.summary() == "Nothing scheduled" and sc.tick(local(2026, 12, 24, 17, 0)) == 0
+
+
+def test_sched_skip_today_and_steps(tmp_path):
+    sc = make_sched(tmp_path)
+    sc.save({"name": "Late", "steps": [{"at": "23:58", "do": "white", "kelvin": 3000},
+                                       {"at": "23:59", "do": "resume"}]})
+    today = datetime.date.today()
+    sc.skip_today(True)
+    assert sc.skipping(today) and sc.tick(local(today.year, today.month, today.day, 23, 58)) == 0
+    sc.skip_today(False)
+    assert sc.tick(local(today.year, today.month, today.day, 23, 58)) == 1
+    assert sc.e.white_on and sc.e.white_k == 3000
+    sc.e.handle({"effect": "chase", "colors": [[255, 0, 0]], "name": "Red"})
+    sc.e.handle({"effect": "stop"})
+    assert sc.tick(local(today.year, today.month, today.day, 23, 59)) == 1 and sc.e.cmd["name"] == "Red", "resume"
+
+
+def test_sched_http(tmp_path):
+    sc = make_sched(tmp_path)
+    srv = fx.start_http(fx.Widget(sc.e, sc.looks, state=sc.state, sched=sc), 18794, set())
+    try:
+        base = "http://127.0.0.1:18794"
+        assert "Saved" in post_json(base, "/schedules", EVERY_NIGHT)
+        data = json.loads(urllib.request.urlopen(base + "/looks.json").read())["schedules"]
+        assert data["list"][0]["steps"][0]["when"] == "sunset" and data["sun"]["sunset"].endswith("PM")
+        assert data["list"][0]["steps"][1]["label"] == "Off" and data["list"][0]["steps"][1]["when"] == "11:00 PM"
+        post_json(base, "/schedules", {**EVERY_NIGHT, "id": "every-night", "name": "Nightly"})
+        assert [s["name"] for s in sc.schedules] == ["Nightly"], "same id: edited in place"
+        post_json(base, "/schedules/every-night/run?step=0", {})
+        assert sc.e.white_on or sc.e.cmd, "tried the step"
+        post_json(base, "/schedules/every-night/enable?on=0", {})
+        assert sc.schedules[0]["enabled"] is False
+        with pytest.raises(urllib.error.HTTPError):
+            post_json(base, "/schedules", {"name": "Bad", "steps": [{"at": "9pm", "do": "off"}]})
+        post_json(base, "/schedules/every-night/delete", {})
+        assert sc.schedules == [] and fx.State(str(tmp_path / "s.json")).data["schedules"] == []
+    finally:
+        srv.shutdown()
+
+
+def test_sched_home_assistant_switches(monkeypatch, tmp_path):
+    sc = make_sched(tmp_path)
+    sc.save(EVERY_NIGHT)
+    c, connect = fake_mqtt(monkeypatch, sc.e, tmp_path, sched=sc)
+    connect()
+    pubs = dict(c.pubs)
+    assert "homeassistant/switch/eave_fx/sched_every_night/config" in pubs
+    assert "homeassistant/sensor/eave_fx/schedule_next/config" in pubs and pubs["eaves/fx/schedule_next"] != ""
+    mqtt_msg(c, "schedule/every-night/set", "OFF")
+    assert sc.schedules[0]["enabled"] is False and dict(c.pubs)["eaves/fx/schedule/every-night"] == "OFF"
+    assert dict(c.pubs)["eaves/fx/schedule_next"] == "Nothing scheduled"
+    mqtt_msg(c, "schedule_skip/set", "ON")
+    assert sc.skipping(datetime.date.today())
+    sc.delete("every-night")
+    assert c.pubs[-1][0] in ("eaves/fx/schedule_next",) and \
+        ("homeassistant/switch/eave_fx/sched_every_night/config", "") in c.pubs, "a deleted schedule's switch goes away"
