@@ -20,6 +20,9 @@ MQTT (base topic FX_TOPIC, default eaves/fx):
                {"zones": [0, 1, 2], "color": "white", "brightness": 100, "seconds": 300}, {"clear": true}
   look/set     a look name or id (the Look select in Home Assistant)
   white/set    {"kelvin": 2700, "brightness": 80}: plain white
+  light/set    the Home Assistant light (JSON schema): {"state": "ON", "brightness": 60, "effect": "<look>"}
+  speed/set    0.05-10, live (keeps the direction); crossfade/set seconds; dark/set "22, 30"
+  settings/set {"dark": [22, 30], "crossfade": 1, "white_k": 2700, "brightness": 80}; settings is retained
   resume       turn back on with the last look or white that was on (after a person spotlight,
                or at sunset when the holiday looks are off)
   holiday/start  start tonight's holiday look (for a sunset automation; not counted as a pick)
@@ -997,6 +1000,7 @@ class Engine:
         self.on_pick = lambda cmd: None  # a look was picked by hand (cmd carried "src": "tap")
         self.last_on = None  # the last look or white that was on (kept through a stop, for resume)
         self.on_last = lambda cmd: None  # last_on changed (saved, so resume works after a restart)
+        self.on_settings = lambda st: None  # settings changed (published to Home Assistant)
         self.fps_now = None  # None until a full 2 s window of the current look has been measured
         self._rate_t, self._rate_f = time.monotonic(), 0
         log.info("LIFX %s: %d zones, %.0f fps", host, self.zones, fps)
@@ -1153,8 +1157,13 @@ class Engine:
         self.on_last(new)
         return new
 
+    def settings(self):
+        return {"dark": sorted(self.default_dark), "crossfade": self.crossfade, "white_k": self.white_k,
+                "brightness": self.brightness}
+
     def apply_settings(self, st):
-        """Settings from the web page: dark (zone list), crossfade (s), white_k, brightness."""
+        """Settings (from the web page or Home Assistant): dark (zone list), crossfade (s), white_k,
+        brightness. In direct mode the engine's dark zones apply to every look, whoever started it."""
         if "crossfade" in st:
             self.crossfade = max(0.0, min(5.0, float(st["crossfade"])))
         if "white_k" in st:
@@ -1164,12 +1173,14 @@ class Engine:
         if "dark" in st:
             dark = sorted({int(z) for z in st["dark"] if 0 <= int(z) < self.zones})
             with self.lock:
+                changed = dark != self.default_dark
                 self.default_dark = dark
-                if self.effect is not None and (self.cmd or {}).get("dark") is None:
+                if self.effect is not None and (self.mode == "direct" or (self.cmd or {}).get("dark") is None):
                     self.dark = set(dark)
                 white = self.white_on
-            if white:
+            if white and changed:
                 self.handle({"effect": "white", "kelvin": self.white_k, "brightness": self.white_b})
+        self.on_settings(self.settings())
 
     def _white(self, cmd):
         """Plain white on the strip's dedicated white LEDs: one whole-strip SetColor, then, once
@@ -1464,6 +1475,34 @@ def custom_look(body, looks=None):
     return look
 
 
+def clean_settings(body, zones):
+    """Check settings from the web page or Home Assistant. dark: a zone list or "22, 30"."""
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
+    st = {}
+    if "dark" in body:
+        d = body["dark"]
+        if isinstance(d, str):
+            d = [x for x in re.split(r"[\s,]+", d.strip()) if x]
+        st["dark"] = sorted({int(z) for z in d if 0 <= int(z) < zones})
+    if "crossfade" in body:
+        st["crossfade"] = round(max(0.0, min(5.0, float(body["crossfade"]))), 1)
+    if "white_k" in body:
+        st["white_k"] = max(1500, min(9000, int(float(body["white_k"]))))
+    if "brightness" in body:
+        st["brightness"] = max(1, min(100, int(float(body["brightness"]))))
+    return st
+
+
+def change_settings(engine, state, body):
+    """Apply and keep settings. -> the checked settings (empty: nothing to change)."""
+    st = clean_settings(body, engine.zones)
+    if st:
+        engine.apply_settings(st)
+        state.set_settings(st)
+    return st
+
+
 def set_white(engine, kelvin=None, brightness=None):
     """One-tap white at a color temperature and brightness. Returns False if it couldn't be done."""
     k = max(1500, min(9000, int(float(kelvin or engine.white_k))))
@@ -1504,11 +1543,30 @@ def start_mqtt(engine, args, looks, state=None):
             name = current_look_name(engine, looks, power)
             if name != NO_ANSWER:  # not a choice in the select: leave its last state
                 client.publish(base + "/look", name, retain=True)
+                publish_light(name)
         except Exception:
             log.exception("publish look")
 
+    def publish_light(name):
+        """The Home Assistant light: on/off, brightness, and the look as its effect."""
+        cmd = engine.cmd
+        on = name != "Lights off"
+        b = int(float(cmd.get("brightness", engine.brightness))) if cmd else (engine.white_b if engine.white_on else engine.brightness)
+        look = looks.find(name)
+        client.publish(base + "/light", json.dumps({"state": "ON" if on else "OFF", "brightness": b,
+                                                    "effect": look["name"] if on and look else None}), retain=True)
+
+    def publish_settings(st=None):
+        st = dict(st or engine.settings())
+        st["dark_text"] = ", ".join(str(z) for z in st["dark"])
+        client.publish(base + "/settings", json.dumps(st), retain=True)
+
+    engine.on_settings = lambda st: engine.mqtt_ok and publish_settings(st)
+
     def publish_state(cmd):
         client.publish(base + "/state", json.dumps(cmd), retain=True)
+        if cmd.get("speed") is not None:
+            client.publish(base + "/speed", str(round(abs(float(cmd["speed"])), 2)), retain=True)
         # Right after a stop the strip is still on (Home Assistant's white look takes over).
         threading.Thread(target=publish_look, args=(True if not engine.cmd else _ASK,), daemon=True).start()
 
@@ -1558,6 +1616,8 @@ def start_mqtt(engine, args, looks, state=None):
         c.subscribe(base + "/white/set")
         c.subscribe(base + "/holiday/start")
         c.subscribe(base + "/resume")
+        for t in ("/light/set", "/speed/set", "/crossfade/set", "/dark/set", "/settings/set"):
+            c.subscribe(base + t)
         if not restore["tried"] and engine.cmd is None and not engine.white_on:
             # Just started: pick up the look that was running before a restart or redeploy (the
             # retained state), instead of leaving the eaves on a still frame. Only once: after a
@@ -1593,6 +1653,33 @@ def start_mqtt(engine, args, looks, state=None):
         c.publish("homeassistant/button/eave_fx/tonight/config", json.dumps({
             "name": "Back to tonight's look", "unique_id": "eave_fx_tonight", "icon": "mdi:calendar-refresh",
             "command_topic": base + "/holiday/start", "device": dev, **avail}), retain=True)
+        # The engine is in charge; these give Home Assistant the same controls as the web page.
+        c.publish("homeassistant/light/eave_fx/light/config", json.dumps({
+            "name": None, "unique_id": "eave_fx_light", "icon": "mdi:home-roof", "schema": "json",
+            "command_topic": base + "/light/set", "state_topic": base + "/light",
+            "brightness": True, "brightness_scale": 100, "effect": True,
+            "effect_list": [l["name"] for l in looks.all if l["id"] != "off"],
+            "device": dev, **avail}), retain=True)
+        c.publish("homeassistant/button/eave_fx/resume/config", json.dumps({
+            "name": "Back to the last look", "unique_id": "eave_fx_resume", "icon": "mdi:restore",
+            "command_topic": base + "/resume", "device": dev, **avail}), retain=True)
+        c.publish("homeassistant/number/eave_fx/speed/config", json.dumps({
+            "name": "Speed", "unique_id": "eave_fx_speed", "icon": "mdi:speedometer",
+            "command_topic": base + "/speed/set", "state_topic": base + "/speed",
+            "min": 0.05, "max": MAX_SPEED, "step": 0.05, "unit_of_measurement": "×", "mode": "box",
+            "device": dev, **avail}), retain=True)
+        c.publish("homeassistant/number/eave_fx/crossfade/config", json.dumps({
+            "name": "Fade between looks", "unique_id": "eave_fx_crossfade", "icon": "mdi:transition",
+            "command_topic": base + "/crossfade/set", "state_topic": base + "/settings",
+            "value_template": "{{ value_json.crossfade }}", "min": 0, "max": 5, "step": 0.5,
+            "unit_of_measurement": "s", "mode": "slider", "entity_category": "config",
+            "device": dev, **avail}), retain=True)
+        c.publish("homeassistant/text/eave_fx/dark/config", json.dumps({
+            "name": "Always-dark zones", "unique_id": "eave_fx_dark", "icon": "mdi:lightbulb-off-outline",
+            "command_topic": base + "/dark/set", "state_topic": base + "/settings",
+            "value_template": "{{ value_json.dark_text }}", "pattern": "^[0-9, ]*$", "max": 255,
+            "entity_category": "config", "device": dev, **avail}), retain=True)
+        publish_settings()
         if engine.mode == "direct":
             c.publish("homeassistant/number/eave_fx/brightness/config", json.dumps({
                 "name": "Brightness", "unique_id": "eave_fx_brightness", "icon": "mdi:brightness-6",
@@ -1601,6 +1688,20 @@ def start_mqtt(engine, args, looks, state=None):
                 "device": dev, **avail}), retain=True)
             publish_brightness(engine.brightness)
         publish_holiday()
+
+    def light_command(w):
+        """{"state": "ON"/"OFF", "brightness": 1-100, "effect": look name} from the light entity."""
+        if str(w.get("state", "ON")).upper() == "OFF":
+            start_look(engine, looks, looks.find("off"))
+            return
+        look = looks.find(w.get("effect")) if w.get("effect") else None
+        if look:
+            start_look(engine, looks, look)
+        elif engine.cmd is None and not engine.white_on:
+            if not engine.resume():
+                set_white(engine)
+        if w.get("brightness") is not None:
+            set_level(engine, w["brightness"])
 
     def on_message(c, userdata, msg):
         try:
@@ -1613,6 +1714,8 @@ def start_mqtt(engine, args, looks, state=None):
                     if isinstance(prev, dict) and str(prev.get("effect", "off")) not in ("off", "stop", "") \
                             and engine.cmd is None and not engine.white_on:
                         log.info("resuming %s after restart", engine.label(prev))
+                        if engine.mode == "direct":
+                            prev.pop("dark", None)
                         engine.handle(prev)
                     else:
                         publish_state(engine.state_now())
@@ -1633,6 +1736,24 @@ def start_mqtt(engine, args, looks, state=None):
                 w = json.loads(text or "{}") if text.strip().startswith("{") else {"kelvin": text}
                 set_white(engine, w.get("kelvin"), w.get("brightness"))
                 return
+            if msg.topic.endswith("/light/set"):  # the Home Assistant light
+                w = json.loads(text) if text.strip().startswith("{") else {"state": text}
+                light_command(w)
+                return
+            if msg.topic.endswith("/speed/set"):  # live, keeps the direction
+                if engine.cmd:
+                    sign = -1 if float(engine.cmd.get("speed", 1)) < 0 else 1
+                    engine.tweak(clean_tweak({"speed": sign * abs(float(text))}))
+                return
+            if msg.topic.endswith("/crossfade/set"):
+                change_settings(engine, state, {"crossfade": text})
+                return
+            if msg.topic.endswith("/dark/set"):
+                change_settings(engine, state, {"dark": text})
+                return
+            if msg.topic.endswith("/settings/set"):
+                change_settings(engine, state, json.loads(text or "{}"))
+                return
             if msg.topic.endswith("/resume"):  # back on with the last look (after the spotlight, at sunset)
                 if not engine.resume():
                     set_white(engine)
@@ -1651,6 +1772,8 @@ def start_mqtt(engine, args, looks, state=None):
                 return
             if isinstance(cmd, str):
                 cmd = {"effect": cmd}
+            if engine.mode == "direct" and isinstance(cmd, dict):
+                cmd.pop("dark", None)  # the engine's own dark zones apply (Settings page)
             engine.handle(cmd)
         except Exception:
             log.exception("bad message on %s: %r", msg.topic, msg.payload[:200])
@@ -1902,21 +2025,8 @@ class Widget:
         return 200, "Deleted."
 
     def settings(self, body):
-        if not isinstance(body, dict):
-            raise ValueError("expected a JSON object")
-        st = {}
-        if "dark" in body:
-            st["dark"] = sorted({int(z) for z in body["dark"] if 0 <= int(z) < self.e.zones})
-        if "crossfade" in body:
-            st["crossfade"] = round(max(0.0, min(5.0, float(body["crossfade"]))), 1)
-        if "white_k" in body:
-            st["white_k"] = max(1500, min(9000, int(body["white_k"])))
-        if "brightness" in body:
-            st["brightness"] = max(1, min(100, int(body["brightness"])))
-        if not st:
+        if not change_settings(self.e, self.state, body):
             return 400, "Nothing to change."
-        self.e.apply_settings(st)
-        self.state.set_settings(st)
         return 200, "Saved."
 
     def resume(self):
@@ -2297,7 +2407,7 @@ function renderSettings(){
   ws.oninput=()=>{wb.textContent=ws.value+" K"};ws.onchange=async()=>{if(await act("settings",{white_k:+ws.value}))s.white_k=+ws.value};wf.append(wl,ws);
   lk.append(cf,bf,wf);
   const ab=section("About","mdi-information-outline");
-  ab.append(el("p","muted",s.mode==="direct"?"This page runs the lights directly. Home Assistant can still start looks, run sunset and sunrise, and use the person spotlight over MQTT; after the spotlight the lights go back to whatever was on here.":"Home Assistant mode: looks are started by Home Assistant's scripts, so live changes from Create apply but Home Assistant keeps its own memory of the last look."),
+  ab.append(el("p","muted",s.mode==="direct"?"The engine runs the lights and keeps everything here: looks, My looks, dark bulbs and settings. Home Assistant shows the same state and controls it (a light with every look as an effect, speed, fade, dark bulbs, back to the last look), and its automations (sunset, sunrise, person spotlight) go through the engine.":"Home Assistant mode: looks are started by Home Assistant's scripts, so live changes from Create apply but Home Assistant keeps its own memory of the last look."),
     el("p","muted",s.zones+" bulbs · "+(data.effects||[]).length+" movements · "+allLooks().length+" looks"));
   wrap.append(dz,lk,ab);root.replaceChildren(wrap);
 }

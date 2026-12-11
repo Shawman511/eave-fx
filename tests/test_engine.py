@@ -649,3 +649,45 @@ def test_mqtt_resume_topic(monkeypatch, tmp_path):
     msg = type("M", (), {"topic": "eaves/fx/resume", "payload": b"", "retain": False})()
     c.on_message(c, None, msg)
     assert e.cmd["name"] == "Blue meteor"
+
+
+def mqtt_msg(c, topic, payload):
+    msg = type("M", (), {"topic": "eaves/fx/" + topic, "payload": payload.encode(), "retain": False})()
+    c.on_message(c, None, msg)
+
+
+def test_home_assistant_gets_the_engines_controls(monkeypatch, tmp_path):
+    """The engine is in charge; Home Assistant gets a light, speed, fade, dark zones and resume."""
+    e = quiet(engine(crossfade=0))
+    e.white_fade = 0
+    c, connect = fake_mqtt(monkeypatch, e, tmp_path)
+    connect()
+    topics = [t for t, _ in c.pubs]
+    for kind in ("light/eave_fx/light", "number/eave_fx/speed", "number/eave_fx/crossfade", "text/eave_fx/dark",
+                 "button/eave_fx/resume"):
+        assert f"homeassistant/{kind}/config" in topics, kind
+    light_cfg = json.loads(dict(c.pubs)["homeassistant/light/eave_fx/light/config"])
+    assert "Candy cane chase" in light_cfg["effect_list"] and "Lights off" not in light_cfg["effect_list"]
+    settings = json.loads([p for t, p in c.pubs if t == "eaves/fx/settings"][-1])
+    assert settings["dark"] == [22, 30] and settings["dark_text"] == "22, 30"
+
+    mqtt_msg(c, "light/set", json.dumps({"state": "ON", "effect": "Candy cane chase", "brightness": 40}))
+    assert e.cmd["name"] == "Candy cane chase" and e.cmd["brightness"] == 40
+    mqtt_msg(c, "speed/set", "3")
+    assert e.cmd["speed"] == 3
+    mqtt_msg(c, "light/set", json.dumps({"state": "OFF"}))
+    assert e.cmd is None
+    mqtt_msg(c, "light/set", json.dumps({"state": "ON"}))
+    assert e.cmd["effect"] == "chase" and e.cmd["speed"] == 3, "ON alone: back to the last look"
+
+    mqtt_msg(c, "dark/set", "1, 2,3")
+    assert e.default_dark == [1, 2, 3] and e.dark == {1, 2, 3}
+    assert json.loads([p for t, p in c.pubs if t == "eaves/fx/settings"][-1])["dark_text"] == "1, 2, 3"
+    assert fx.State(str(tmp_path / "s.json")).data["settings"]["dark"] == [1, 2, 3], "kept across restarts"
+    mqtt_msg(c, "crossfade/set", "2.5")
+    assert e.crossfade == 2.5
+
+    mqtt_msg(c, "set", json.dumps({"effect": "twinkle", "colors": [[255, 0, 0]], "dark": [50, 51]}))
+    assert e.dark == {1, 2, 3}, "a Home Assistant script's dark list doesn't override the engine's"
+    light = json.loads([p for t, p in c.pubs if t == "eaves/fx/light"][-1])
+    assert light["state"] == "ON"

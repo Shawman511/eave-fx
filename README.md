@@ -146,8 +146,17 @@ two nights when there's a choice.
 
 ## Home Assistant
 
-Point `MQTT_HOST` at your broker (the Mosquitto add-on works) and the engine appears as a device
-with a **Look** select, **Brightness**, **Holiday look tonight**, a **Back to tonight's look** button, **Effect** and **Status**. See
+Point `MQTT_HOST` at your broker (the Mosquitto add-on works) and the engine appears as a device.
+The engine stays in charge (looks, My looks, dark zones and settings live in it); Home Assistant
+gets the same controls as the web page:
+
+- a **light** (on/off, brightness, and every look as its effect; on by itself goes back to the last look)
+- **Look** select, **Brightness**, **Speed** (live), **Fade between looks**, **Always-dark zones**
+- **Back to the last look** and **Back to tonight's look** buttons
+- **Holiday look tonight**, **Effect** and **Status**
+
+Dark-zone lists sent by Home Assistant scripts in `set` commands are ignored in `direct` mode, so the
+engine's own list (Settings page, or the Always-dark zones entity) applies to every look. See
 [homeassistant/README.md](homeassistant/README.md) for a dashboard card, holiday looks at sunset,
 a welcome light, and `FX_LOOK_MODE=homeassistant` for setups where your own scripts should stay in
 charge.
@@ -187,6 +196,9 @@ take over from `FX_DARK`, `FX_CROSSFADE`, `FX_BRIGHTNESS` and `FX_WHITE_K`.
 | `white/set` | `{"kelvin": 2700, "brightness": 80}` |
 | `holiday/start` | Start tonight's holiday look (for a sunset automation; not counted as a pick) |
 | `resume` | Back on with the last look or white that was on (after a person spotlight, or at sunset) |
+| `light/set` | The Home Assistant light (JSON schema): `{"state": "ON", "brightness": 60, "effect": "Candy cane chase"}` |
+| `speed/set`, `crossfade/set`, `dark/set` | Live speed (0.05-10), fade seconds, always-dark zones (`22, 30`) |
+| `settings/set` | `{"dark": [22, 30], "crossfade": 1, "white_k": 2700, "brightness": 80}` (retained state on `settings`) |
 | `brightness/set` | 1-100 |
 | `overlay` | `{"zones": [0,1,2], "color": "white", "brightness": 100, "seconds": 300}` or `{"clear": true}` |
 | `state`, `look`, `brightness`, `holiday`, `status` | Retained state (`status` is the last will) |
