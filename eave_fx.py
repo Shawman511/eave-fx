@@ -20,6 +20,8 @@ MQTT (base topic FX_TOPIC, default eaves/fx):
                {"zones": [0, 1, 2], "color": "white", "brightness": 100, "seconds": 300}, {"clear": true}
   look/set     a look name or id (the Look select in Home Assistant)
   white/set    {"kelvin": 2700, "brightness": 80}: plain white
+  resume       turn back on with the last look or white that was on (after a person spotlight,
+               or at sunset when the holiday looks are off)
   holiday/start  start tonight's holiday look (for a sunset automation; not counted as a pick)
                 (also the "Back to tonight's look" button in Home Assistant)
   brightness/set   1-100 (direct mode)
@@ -38,6 +40,11 @@ HTTP (FX_HTTP_PORT, default 8787):
   POST /custom              start any movement with your own colors (JSON: effect, colors, speed, block, base)
   POST /tonight             back to tonight's holiday look (not counted as a pick)
   POST /stars/<id>          star / unstar a look
+  POST /tweak               change the running look live (JSON: any of effect, colors, speed, block, blend,
+                            brightness, name); a new movement starts it
+  POST /mylooks             save a look to My looks (JSON: name, effect, colors, ...); /mylooks/<id>/delete
+  POST /settings            JSON: dark (zone list), crossfade (s), white_k, brightness; kept in FX_STATE
+  POST /resume              back on with the last look or white that was on
   POST /white?kelvin=2700&brightness=80, /brightness?value=60
   GET  /healthz
 
@@ -256,6 +263,9 @@ def _cal_date(year, spec):
     return datetime.date(year, mm, dd)
 
 
+MY_LOOKS = "My looks"
+
+
 class Looks:
     """looks.yaml: the looks, the dashboard favorites and the holiday calendar."""
 
@@ -272,10 +282,19 @@ class Looks:
             except Exception as exc:  # keep running without looks
                 self.error = f"{type(exc).__name__}: {exc}"
                 log.error("looks: %s", self.error)
-        self.all = BUILTIN_LOOKS + self.looks
+        self.mine = []
+        self._index()
+        log.info("looks: %d from %s", len(self.looks), path)
+
+    def _index(self):
+        self.all = BUILTIN_LOOKS + self.mine + self.looks
         self.by_id = {l["id"]: l for l in self.all}
         self.by_name = {l["name"].lower(): l for l in self.all}
-        log.info("looks: %d from %s", len(self.looks), path)
+
+    def set_mine(self, mine):
+        """Looks saved from the web page (State "mine"), shown first as "My looks"."""
+        self.mine = [dict(l, group=MY_LOOKS) for l in mine or [] if l.get("id") and l.get("name") and l.get("effect")]
+        self._index()
 
     def find(self, key):
         key = str(key or "").strip()
@@ -333,7 +352,7 @@ class State:
     def __init__(self, path=None):
         self.path = path
         self.lock = threading.RLock()
-        self.data = {"stars": [], "picks": {}, "nights": []}
+        self.data = {"stars": [], "picks": {}, "nights": [], "mine": [], "settings": {}, "last_on": None}
         if path and os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as f:
@@ -403,6 +422,44 @@ class State:
             self.save()
         return name, looks.find(lid)
 
+    def save_mine(self, look):
+        """Save (or replace, by name) a look made on the web page. -> the saved look."""
+        with self.lock:
+            mine = [l for l in self.data["mine"] if l.get("name", "").lower() != look["name"].lower()]
+            old = next((l for l in self.data["mine"] if l.get("name", "").lower() == look["name"].lower()), None)
+            if old:
+                lid = old["id"]
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "-", look["name"].lower()).strip("-")[:30] or "look"
+                lid, n = "my-" + slug, 2
+                while any(l["id"] == lid for l in mine):
+                    lid, n = f"my-{slug}-{n}", n + 1
+            saved = dict(look, id=lid)
+            mine.append(saved)
+            self.data["mine"] = mine
+            self.save()
+            return saved
+
+    def delete_mine(self, lid):
+        with self.lock:
+            before = len(self.data["mine"])
+            self.data["mine"] = [l for l in self.data["mine"] if l.get("id") != lid]
+            if lid in self.data["stars"]:
+                self.data["stars"].remove(lid)
+            self.save()
+            return len(self.data["mine"]) < before
+
+    def set_settings(self, st):
+        with self.lock:
+            self.data["settings"] = {**self.data["settings"], **st}
+            self.save()
+
+    def set_last_on(self, cmd):
+        with self.lock:
+            if cmd != self.data.get("last_on"):
+                self.data["last_on"] = cmd
+                self.save()
+
     def favorites(self, looks, limit=8):
         """Starred looks, then the most-picked ones (2+ picks), then looks.yaml's favorites."""
         top = sorted((lid for lid, n in self.data["picks"].items() if n >= 2), key=lambda x: -self.picks(x))
@@ -430,6 +487,11 @@ def parse_color(c):
     return (h, s, 3500, v)
 
 
+def color_hex(c):
+    h, s, k, v = parse_color(c)
+    return hsvk_hex(h, s, v, k)
+
+
 def mix(a, b, f):
     """Blend two (h, s, k) or (h, s, k, value) colors; hue takes the short way round."""
     dh = ((b[0] - a[0] + 0.5) % 1.0) - 0.5
@@ -454,17 +516,40 @@ def to_hsbk(h, s, v, k):
 # Each effect is a class with frame(t, dt) -> list of (h, s, v, k) per zone (v 0..1).
 
 class Effect:
+    # PHASE: the movement is a function of t * rate(), so a live speed change can keep the strip
+    # where it is (the engine rescales time) instead of jumping.
+    PHASE = False
+    BLEND = 0.0  # default blend between color blocks (0 crisp .. 1 a smooth gradient)
+
     def __init__(self, n, cmd):
         self.n = n
+        self.update(cmd)
+
+    def update(self, cmd):
+        """Take new settings (colors, brightness, speed, block, blend) without restarting."""
         self.cmd = cmd
         cols = cmd.get("colors") or [[255, 180, 120]]
         self.pal = [parse_color(c) for c in cols]
         self.bri = max(0.0, min(1.0, float(cmd.get("brightness", 80)) / 100))
         self.speed = float(cmd.get("speed", 1.0))
         self.block = max(1, int(cmd.get("block", 3)))
+        b = cmd.get("blend")
+        self.blend = max(0.0, min(1.0, float(self.BLEND if b is None else b)))
+
+    def rate(self):
+        """What t is multiplied by in the movement (for keeping the phase on a speed change)."""
+        return abs(self.speed)
 
     def pattern(self, i, offset=0.0):
-        return self.pal[int(math.floor((i + offset) / self.block)) % len(self.pal)]
+        x = (i + offset) / self.block
+        k = int(math.floor(x))
+        a = self.pal[k % len(self.pal)]
+        if self.blend <= 0 or len(self.pal) < 2:
+            return a
+        f = (x - k - (1 - self.blend)) / self.blend  # the last `blend` of each block blends into the next
+        if f <= 0:
+            return a
+        return mix(a, self.pal[(k + 1) % len(self.pal)], min(1.0, f))
 
 
 class Static(Effect):
@@ -474,21 +559,28 @@ class Static(Effect):
 
 class Chase(Effect):
     """Pattern scrolls smoothly. speed = zones per second (negative reverses)."""
+    PHASE = True
+    BLEND = 0.2  # crisp blocks, soft edge
+
+    def rate(self):
+        return self.speed
+
     def frame(self, t, dt):
         off = t * self.speed * 4  # speed 1.0 = 4 zones/s
         out = []
         for i in range(self.n):
-            x = (i + off) / self.block
-            f = x - math.floor(x)
-            a = self.pal[int(math.floor(x)) % len(self.pal)]
-            b = self.pal[(int(math.floor(x)) + 1) % len(self.pal)]
-            c = mix(a, b, max(0.0, (f - 0.8) / 0.2))  # crisp blocks, soft edge
+            c = self.pattern(i, off)
             out.append((c[0], c[1], self.bri * c[3], c[2]))
         return out
 
 
 class Fade(Effect):
     """Whole strip drifts through the palette. speed 1.0 = 4 s per color."""
+    PHASE = True
+
+    def rate(self):
+        return max(0.05, self.speed)
+
     def frame(self, t, dt):
         per = 4.0 / max(0.05, self.speed)
         x = t / per
@@ -504,8 +596,11 @@ class Twinkle(Effect):
     """Base pattern with random lights flashing bright and fading out.
     speed 1.0 = about 10 new sparkles per second across the strip."""
     def __init__(self, n, cmd):
-        super().__init__(n, cmd)
         self.level = [0.0] * n
+        super().__init__(n, cmd)
+
+    def update(self, cmd):
+        super().update(cmd)
         self.base = min(self.bri, 0.6) * 0.55
         self.peak = max(self.bri, 0.85)
 
@@ -575,11 +670,12 @@ class Flicker(Effect):
     """Candle-like warm light: steady glow with random soft dips. Uses the first color
     (default 2200 K)."""
     def __init__(self, n, cmd):
-        if not cmd.get("colors"):
-            cmd = dict(cmd, colors=[2200])
-        super().__init__(n, cmd)
         self.v = [1.0] * n
         self.target = [1.0] * n
+        super().__init__(n, cmd)
+
+    def update(self, cmd):
+        super().update(cmd if cmd.get("colors") else dict(cmd, colors=[2200]))
 
     def frame(self, t, dt):
         k = 1 - math.exp(-dt / 0.12)
@@ -595,6 +691,11 @@ class Flicker(Effect):
 
 class Rainbow(Effect):
     """Rainbow flowing along the strip. speed 1.0 = one full cycle every 10 s."""
+    PHASE = True
+
+    def rate(self):
+        return self.speed
+
     def frame(self, t, dt):
         spread = 1.0 / max(1.0, float(self.cmd.get("spread", 60)))
         return [((t * self.speed / 10 + i * spread) % 1.0, 1.0, self.bri, 3500) for i in range(self.n)]
@@ -602,6 +703,11 @@ class Rainbow(Effect):
 
 class Breathe(Effect):
     """Pattern slowly brightening and dimming. speed 1.0 = 6 s per breath."""
+    PHASE = True
+
+    def rate(self):
+        return self.speed
+
     def frame(self, t, dt):
         f = 0.5 - 0.5 * math.cos(2 * math.pi * t * self.speed / 6)
         v = self.bri * (0.15 + 0.85 * f)
@@ -611,6 +717,11 @@ class Breathe(Effect):
 class Show(Effect):
     """Old-style light show: the pattern fades in, holds, fades out, then comes back shifted to
     the next colors. speed 1.0 = 6 s per cycle."""
+    PHASE = True
+
+    def rate(self):
+        return max(0.05, self.speed)
+
     def frame(self, t, dt):
         cyc = 6.0 / max(0.05, self.speed)
         k = int(t / cyc)
@@ -634,6 +745,8 @@ class Show(Effect):
 class Wipe(Effect):
     """Each palette color sweeps along the strip over the last one, holds, then the next.
     speed 1.0 = 24 zones per second, 1.5 s hold. Negative speed wipes from the far end."""
+    PHASE = True
+
     def frame(self, t, dt):
         v = 24 * max(0.05, abs(self.speed))
         cyc = (self.n + 4) / v + 1.5
@@ -652,6 +765,8 @@ class Wipe(Effect):
 class Scanner(Effect):
     """A bright comet bouncing end to end over a dim pattern; it takes the next color each pass.
     speed 1.0 = 30 zones per second."""
+    PHASE = True
+
     def frame(self, t, dt):
         v = 30 * max(0.05, abs(self.speed))
         span = max(1, self.n - 1)
@@ -717,6 +832,8 @@ class Ripple(Effect):
 class Marquee(Effect):
     """Classic flashing Christmas lights: alternate blocks blink on and off in turn, with a
     quick soft edge. speed 1.0 = 2 flashes per second."""
+    PHASE = True
+
     def frame(self, t, dt):
         rate = 2 * max(0.05, abs(self.speed))
         ph = t * rate
@@ -736,6 +853,11 @@ class Marquee(Effect):
 class Wave(Effect):
     """Brightness rolls along the strip in waves over the pattern (the "in waves" mode of
     old light controllers). speed 1.0 = 10 zones/s, waves 24 zones apart."""
+    PHASE = True
+
+    def rate(self):
+        return self.speed
+
     def frame(self, t, dt):
         out = []
         for i in range(self.n):
@@ -749,6 +871,8 @@ class Cycle(Effect):
     """Old-style color-changing bulbs: every bulb fades through the colors, one step ahead of its
     neighbor, so side-by-side bulbs never match. Holds each color, then blends to the next.
     speed 1.0 = 3 s per color."""
+    PHASE = True
+
     def frame(self, t, dt):
         per = 3.0 / max(0.05, abs(self.speed))
         n = len(self.pal)
@@ -778,6 +902,11 @@ class Shuffle(Effect):
         self.src = [self.pal[k] for k in self.idx]
         self.f = [1.0] * n
 
+    def update(self, cmd):
+        super().update(cmd)
+        if hasattr(self, "idx"):  # live color change: keep every bulb on a color that still exists
+            self.idx = [k % len(self.pal) for k in self.idx]
+
     def frame(self, t, dt):
         m = len(self.pal)
         for i in range(self.n):
@@ -805,6 +934,20 @@ EFFECTS = {"static": Static, "pattern": Static, "chase": Chase, "fade": Fade, "t
            "meteor": Meteor, "flame": Flame, "flicker": Flicker, "rainbow": Rainbow, "breathe": Breathe,
            "show": Show, "wipe": Wipe, "scanner": Scanner, "glitter": Glitter, "ripple": Ripple,
            "marquee": Marquee, "wave": Wave, "cycle": Cycle, "shuffle": Shuffle}
+
+
+def effect_label(effect):
+    return next((e["name"] for e in EFFECT_INFO if e["id"] == effect), str(effect).title())
+
+
+def tweaked_name(name, effect):
+    """Name for a look changed by hand: "Candy cane chase (custom)", or "Custom chase"."""
+    name = str(name or "").strip()
+    if name.endswith("(custom)"):
+        return name
+    if name and not name.startswith("Custom ") and name != "Normal (white)":
+        return f"{name} (custom)"
+    return f"Custom {effect_label(effect).lower()}"
 
 
 # ----------------------------------------------------------------------------- engine
@@ -852,6 +995,8 @@ class Engine:
         self._white_gen = 0       # bumps on every look change; a late dark-zone blank checks it
         self.on_brightness = lambda v: None
         self.on_pick = lambda cmd: None  # a look was picked by hand (cmd carried "src": "tap")
+        self.last_on = None  # the last look or white that was on (kept through a stop, for resume)
+        self.on_last = lambda cmd: None  # last_on changed (saved, so resume works after a restart)
         self.fps_now = None  # None until a full 2 s window of the current look has been measured
         self._rate_t, self._rate_f = time.monotonic(), 0
         log.info("LIFX %s: %d zones, %.0f fps", host, self.zones, fps)
@@ -932,7 +1077,7 @@ class Engine:
         if lid == "normal":
             cmd = {"effect": "white", "kelvin": self.white_k}
         else:
-            cmd = {k: look[k] for k in ("effect", "colors", "block", "speed") if k in look}
+            cmd = {k: look[k] for k in ("effect", "colors", "block", "speed", "blend") if k in look}
         cmd["brightness"] = look.get("brightness", self.brightness)
         cmd["name"] = look["name"]
         if manual:
@@ -941,15 +1086,90 @@ class Engine:
         self.handle(cmd)
 
     def set_brightness(self, value):
-        """Direct mode: brightness 1-100 for the running look (restarts it, crossfading) and the
+        """Direct mode: brightness 1-100 for the running look (changed live, in place) and the
         looks after it."""
         self.brightness = max(1, min(100, int(float(value))))
         self.on_brightness(self.brightness)
-        cmd = self.cmd
-        if cmd:
-            self.handle({**cmd, "brightness": self.brightness})  # not a new pick: no "src"
+        if self.cmd:
+            try:
+                self.tweak({"brightness": self.brightness})
+            except ValueError:  # it stopped meanwhile
+                pass
         elif self.white_on:
             self.handle({"effect": "white", "kelvin": self.white_k, "brightness": self.brightness})
+
+    def resume(self):
+        """Turn the strip back on with the last look or white that was on (after a stop, the person
+        spotlight or a sunrise). -> False if nothing has been on yet."""
+        cmd = self.last_on
+        if not cmd:
+            return False
+        log.info("resume %s", self.label(cmd))
+        self.sock.sendto(set_light_power(True, 0), (self.host, LIFX_PORT))
+        self.handle(cmd)
+        return True
+
+    def tweak(self, params):
+        """Change the running look live: any of colors, speed, block, blend, brightness, name (from
+        clean_tweak). Same movement: applied to the running effect in place, keeping its motion
+        (no restart, no crossfade). A new movement, or nothing running: starts it, with the
+        current settings carried over."""
+        params = dict(params)
+        with self.lock:
+            cur = dict(self.cmd) if self.cmd else None
+        if cur is None or ("effect" in params and params["effect"] != cur.get("effect")):
+            if cur is None and "effect" not in params:
+                raise ValueError("nothing running to change: pick a movement")
+            keep = {k: v for k, v in (cur or {}).items() if k in ("colors", "speed", "block", "blend", "brightness", "dark", "zones")}
+            if "effect" in params and "blend" not in params:
+                keep.pop("blend", None)  # each movement has its own default edge
+            cmd = {**keep, **params}
+            cmd.setdefault("brightness", self.brightness)
+            cmd.setdefault("name", tweaked_name(cur.get("name") if cur else None, cmd["effect"]))
+            self.sock.sendto(set_light_power(True, 0), (self.host, LIFX_PORT))
+            self.handle(cmd)
+            return cmd
+        with self.tx:
+            with self.lock:
+                if self.effect is None or self.cmd is None:
+                    raise ValueError("the look stopped")
+                new = {**self.cmd, **params}
+                if "name" not in params and set(params) - {"brightness"}:  # brightness alone keeps the name
+                    new["name"] = tweaked_name(self.cmd.get("name"), new.get("effect"))
+                now = time.monotonic()
+                old = self.effect.rate()
+                self.effect.update(new)
+                if self.effect.PHASE:
+                    r = self.effect.rate()
+                    if old and r:  # keep the strip where it is: t * rate stays the same
+                        self.t0 = now - (now - self.t0) * old / r
+                self.from_frame = None
+                self.cmd = new
+                self.last_on = new
+        if "brightness" in params:
+            self.brightness = int(float(new["brightness"]))
+            self.on_brightness(self.brightness)
+        self.on_state(new)
+        self.on_last(new)
+        return new
+
+    def apply_settings(self, st):
+        """Settings from the web page: dark (zone list), crossfade (s), white_k, brightness."""
+        if "crossfade" in st:
+            self.crossfade = max(0.0, min(5.0, float(st["crossfade"])))
+        if "white_k" in st:
+            self.white_k = max(1500, min(9000, int(st["white_k"])))
+        if "brightness" in st:
+            self.brightness = max(1, min(100, int(st["brightness"])))
+        if "dark" in st:
+            dark = sorted({int(z) for z in st["dark"] if 0 <= int(z) < self.zones})
+            with self.lock:
+                self.default_dark = dark
+                if self.effect is not None and (self.cmd or {}).get("dark") is None:
+                    self.dark = set(dark)
+                white = self.white_on
+            if white:
+                self.handle({"effect": "white", "kelvin": self.white_k, "brightness": self.white_b})
 
     def _white(self, cmd):
         """Plain white on the strip's dedicated white LEDs: one whole-strip SetColor, then, once
@@ -973,7 +1193,10 @@ class Engine:
                 self.history.appendleft((self.since, "Normal (white)"))
             self._send_white(k, b, dark, gen)
         log.info("white %d K, %d%%", k, b)
-        self.on_state({"effect": "white", "kelvin": k, "brightness": b, "name": "Normal (white)"})
+        white = {"effect": "white", "kelvin": k, "brightness": b, "name": "Normal (white)"}
+        self.last_on = white
+        self.on_state(white)
+        self.on_last(white)
 
     def _send_white(self, k, b, dark, gen, fade=None):
         fade = max(0.0, float(self.white_fade if fade is None else fade))
@@ -1036,7 +1259,9 @@ class Engine:
             self.fps_now, self._rate_t, self._rate_f = None, time.monotonic(), self.frames
             self.sock.sendto(stop_firmware_effect(), (self.host, LIFX_PORT))
             log.info("start %s: %s", name, json.dumps({k: v for k, v in cmd.items() if k != "dark"}))
+            self.last_on = cmd
             self.on_state(cmd)
+        self.on_last(cmd)
         if tapped:
             self.on_pick(cmd)
 
@@ -1167,7 +1392,58 @@ EFFECT_INFO = [
     {"id": "shuffle", "name": "Shuffle", "colors": True}, {"id": "flicker", "name": "Candle flicker", "colors": True},
     {"id": "flame", "name": "Flame", "colors": False}, {"id": "rainbow", "name": "Rainbow", "colors": False},
 ]
-MAX_CUSTOM_COLORS = 8
+MAX_CUSTOM_COLORS = 12
+MAX_SPEED = 10.0
+MAX_BLOCK = 20
+
+
+def clean_colors(colors):
+    out = []
+    for c in colors or []:
+        if isinstance(c, str) and c.lower() == "white":
+            out.append("white")
+        elif isinstance(c, (int, float)) and not isinstance(c, bool):
+            out.append(max(1500, min(9000, int(c))))
+        elif isinstance(c, str) and len(c) == 7 and c[0] == "#":
+            out.append([int(c[i:i + 2], 16) for i in (1, 3, 5)])
+        elif isinstance(c, list) and len(c) == 3:
+            out.append([max(0, min(255, int(v))) for v in c])
+        else:
+            raise ValueError(f"bad color {c!r}")
+    if len(out) > MAX_CUSTOM_COLORS:
+        raise ValueError(f"at most {MAX_CUSTOM_COLORS} colors")
+    return out
+
+
+def clean_tweak(body):
+    """Check a partial look from the web page (any of effect, colors, speed, block, blend,
+    brightness, name). Raises ValueError with a readable message."""
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
+    out = {}
+    if body.get("effect") is not None:
+        effect = str(body["effect"]).lower()
+        if effect not in EFFECTS:
+            raise ValueError(f"unknown movement {effect!r}")
+        out["effect"] = effect
+    if "colors" in body:
+        cols = clean_colors(body["colors"])
+        if cols:
+            out["colors"] = cols
+        elif out.get("effect", "") not in ("flame", "rainbow"):
+            raise ValueError("pick at least one color")
+    if body.get("speed") is not None:
+        sp = max(-MAX_SPEED, min(MAX_SPEED, float(body["speed"])))
+        out["speed"] = round(sp if abs(sp) >= 0.02 else math.copysign(0.02, sp or 1), 3)
+    if body.get("block") is not None:
+        out["block"] = max(1, min(MAX_BLOCK, int(body["block"])))
+    if body.get("blend") is not None:
+        out["blend"] = round(max(0.0, min(1.0, float(body["blend"]))), 2)
+    if body.get("brightness") is not None:
+        out["brightness"] = max(1, min(100, int(float(body["brightness"]))))
+    if body.get("name"):
+        out["name"] = str(body["name"]).strip()[:40]
+    return out
 
 
 def custom_look(body, looks=None):
@@ -1175,31 +1451,16 @@ def custom_look(body, looks=None):
     can start. Raises ValueError with a readable message."""
     if not isinstance(body, dict):
         raise ValueError("expected a JSON object")
-    effect = str(body.get("effect") or "").lower()
-    if effect not in EFFECTS:
-        raise ValueError(f"unknown movement {effect!r}")
-    colors = []
-    for c in body.get("colors") or []:
-        if isinstance(c, str) and c.lower() == "white":
-            colors.append("white")
-        elif isinstance(c, (int, float)) and not isinstance(c, bool):
-            colors.append(max(1500, min(9000, int(c))))
-        elif isinstance(c, str) and len(c) == 7 and c[0] == "#":
-            colors.append([int(c[i:i + 2], 16) for i in (1, 3, 5)])
-        elif isinstance(c, list) and len(c) == 3:
-            colors.append([max(0, min(255, int(v))) for v in c])
-        else:
-            raise ValueError(f"bad color {c!r}")
-    if len(colors) > MAX_CUSTOM_COLORS:
-        raise ValueError(f"at most {MAX_CUSTOM_COLORS} colors")
-    speed = max(-5.0, min(5.0, float(body.get("speed", 1.0))))
-    block = max(1, min(12, int(body.get("block", 3))))
+    if str(body.get("effect") or "").lower() not in EFFECTS:
+        raise ValueError(f"unknown movement {str(body.get('effect') or '')!r}")
+    c = clean_tweak({k: v for k, v in body.items() if k != "colors" or v})
     base = looks.find(body.get("base")) if looks and body.get("base") else None
-    label = next((e["name"] for e in EFFECT_INFO if e["id"] == effect), effect.title())
-    look = {"id": "custom", "name": f"{base['name']} (custom)" if base else f"Custom {label.lower()}",
-            "effect": effect, "speed": round(speed, 2), "block": block}
-    if colors:
-        look["colors"] = colors
+    look = {"id": "custom", "name": c.get("name") or (f"{base['name']} (custom)" if base else
+                                                       f"Custom {effect_label(c['effect']).lower()}"),
+            "effect": c["effect"], "speed": c.get("speed", 1.0), "block": c.get("block", 3)}
+    for k in ("colors", "blend", "brightness"):
+        if k in c:
+            look[k] = c[k]
     return look
 
 
@@ -1296,6 +1557,7 @@ def start_mqtt(engine, args, looks, state=None):
         c.subscribe(base + "/brightness/set")
         c.subscribe(base + "/white/set")
         c.subscribe(base + "/holiday/start")
+        c.subscribe(base + "/resume")
         if not restore["tried"] and engine.cmd is None and not engine.white_on:
             # Just started: pick up the look that was running before a restart or redeploy (the
             # retained state), instead of leaving the eaves on a still frame. Only once: after a
@@ -1370,6 +1632,10 @@ def start_mqtt(engine, args, looks, state=None):
             if msg.topic.endswith("/white/set"):  # {"kelvin": 2700, "brightness": 80} (either may be left out)
                 w = json.loads(text or "{}") if text.strip().startswith("{") else {"kelvin": text}
                 set_white(engine, w.get("kelvin"), w.get("brightness"))
+                return
+            if msg.topic.endswith("/resume"):  # back on with the last look (after the spotlight, at sunset)
+                if not engine.resume():
+                    set_white(engine)
                 return
             if msg.topic.endswith("/holiday/start"):  # sunset: tonight's holiday look (not a hand pick)
                 name, look = state.tonight(looks)
@@ -1560,7 +1826,9 @@ class Widget:
         return {"v": PAGE_VERSION, "zones": [hsvk_hex(*z) for z in frame], "dark": sorted(e.dark or e.default_dark),
                 "kelvin": e.white_k, "brightness": int(float(cmd.get("brightness", e.brightness))) if cmd else e.brightness,
                 "look": e.label(cmd) if cmd else current_look_name(e, self.looks, self.power()),
-                "effect": cmd.get("effect") if cmd else None, "fps": round(fps, 1) if fps else None}
+                "effect": cmd.get("effect") if cmd else None, "fps": round(fps, 1) if fps else None,
+                "cmd": {k: cmd[k] for k in ("effect", "colors", "speed", "block", "blend", "brightness", "name")
+                        if k in cmd} if cmd else None, "white_on": e.white_on}
 
     def star(self, look_id):
         look = self.looks.find(look_id)
@@ -1600,9 +1868,70 @@ class Widget:
         self._power = (0.0, None)
         return 200, f"Back to {look['name']}."
 
+    def tweak(self, body):
+        """Live change from the Create page: applied to the running look in place."""
+        params = clean_tweak(body)
+        if not params:
+            return 400, "Nothing to change."
+        cmd = self.e.tweak(params)
+        self._power = (0.0, None)
+        return 200, f"{cmd['name']}."
+
+    def save_mine(self, body):
+        """Save a look from the Create page to My looks (same name replaces it)."""
+        c = clean_tweak(body)
+        if not c.get("name"):
+            return 400, "Give the look a name."
+        if "effect" not in c:
+            return 400, "Pick a movement."
+        if c["effect"] not in ("flame", "rainbow") and not c.get("colors"):
+            return 400, "Pick at least one color."
+        look = {k: c[k] for k in ("name", "effect", "colors", "speed", "block", "blend", "brightness") if k in c}
+        look["swatch"] = [color_hex(x) for x in c.get("colors", [])][:8]
+        saved = self.state.save_mine(look)
+        self.looks.set_mine(self.state.data["mine"])
+        with self.e.lock:  # the running look is this one now: show its saved name
+            if self.e.cmd and self.e.cmd.get("effect") == saved["effect"] and self.e.cmd.get("colors") == saved.get("colors"):
+                self.e.cmd["name"] = saved["name"]
+        return 200, f"Saved {saved['name']} to My looks."
+
+    def delete_mine(self, lid):
+        if not self.state.delete_mine(lid):
+            return 404, "No such saved look."
+        self.looks.set_mine(self.state.data["mine"])
+        return 200, "Deleted."
+
+    def settings(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("expected a JSON object")
+        st = {}
+        if "dark" in body:
+            st["dark"] = sorted({int(z) for z in body["dark"] if 0 <= int(z) < self.e.zones})
+        if "crossfade" in body:
+            st["crossfade"] = round(max(0.0, min(5.0, float(body["crossfade"]))), 1)
+        if "white_k" in body:
+            st["white_k"] = max(1500, min(9000, int(body["white_k"])))
+        if "brightness" in body:
+            st["brightness"] = max(1, min(100, int(body["brightness"])))
+        if not st:
+            return 400, "Nothing to change."
+        self.e.apply_settings(st)
+        self.state.set_settings(st)
+        return 200, "Saved."
+
+    def resume(self):
+        if not self.e.resume():
+            return 404, "Nothing has been on yet."
+        self._power = (0.0, None)
+        return 200, f"Back to {self.e.label(self.e.last_on)}."
+
     def looks_json(self):
         # The page has White and Off buttons up top, so the built-in looks don't get a tab or tiles.
         groups = []
+        if self.looks.mine:
+            groups.append({"name": MY_LOOKS, "looks": [{k: l[k] for k in ("id", "name", "icon", "effect", "swatch", "colors",
+                                                                          "speed", "block", "blend", "brightness") if k in l}
+                                                       for l in self.looks.mine]})
         for l in self.looks.looks:
             if not groups or groups[-1]["name"] != l.get("group"):
                 groups.append({"name": l.get("group") or "Looks", "looks": []})
@@ -1610,7 +1939,11 @@ class Widget:
                                                           "colors", "speed", "block") if k in l})
         holiday, tonight = self.state.tonight(self.looks)
         favs = [x for x in self.state.favorites(self.looks, limit=12) if x not in ("normal", "off")][:8]
-        return {"favorites": favs, "groups": groups, "effects": EFFECT_INFO,
+        e = self.e
+        settings = {"dark": sorted(e.default_dark), "crossfade": e.crossfade, "white_k": e.white_k,
+                    "brightness": e.brightness, "zones": e.zones, "mode": e.mode}
+        return {"favorites": favs, "groups": groups, "effects": EFFECT_INFO, "settings": settings,
+                "limits": {"colors": MAX_CUSTOM_COLORS, "speed": MAX_SPEED, "block": MAX_BLOCK},
                 "stars": list(self.state.data["stars"]), "picks": dict(self.state.data["picks"]),
                 "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None}
 
@@ -1622,262 +1955,382 @@ PAGE = r"""<!doctype html>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23ffb347' d='M12 3 2 12h3v8h14v-8h3z'/></svg>">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
 <style>
-:root{--bg:#0d1015;--panel:#151a21;--card:#1a2029;--line:#262e3a;--text:#e9edf2;--muted:#8d97a6;--accent:#7aa7ff;--star:#ffc24a}
-@media (prefers-color-scheme: light){:root{--bg:#f3f5f8;--panel:#fff;--card:#fff;--line:#e1e5eb;--text:#1a1f26;--muted:#5f6876;--accent:#2f6fe0;--star:#e0a000}}
+:root{--bg:#0d1015;--panel:#151a21;--card:#1a2029;--line:#262e3a;--text:#e9edf2;--muted:#8d97a6;--accent:#7aa7ff;--star:#ffc24a;--danger:#ff6b6b}
+@media (prefers-color-scheme: light){:root{--bg:#f3f5f8;--panel:#fff;--card:#fff;--line:#e1e5eb;--text:#1a1f26;--muted:#5f6876;--accent:#2f6fe0;--star:#e0a000;--danger:#d93838}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
-header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
-.top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-top:18px}
-h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px}
-.now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button{font:inherit;color:inherit}
+.wrap{max-width:1120px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:3;background:var(--bg);border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:14px}
+h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px;white-space:nowrap}
+.now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .now b{color:var(--text);font-weight:600}
-.house{margin:14px 0 12px;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:16px 14px 12px;position:relative}
-.house::before{content:"";position:absolute;left:14px;right:14px;top:31px;height:2px;background:#202833;border-radius:2px}
+.house{margin:10px 0;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:14px 14px 10px;position:relative}
+.house::before{content:"";position:absolute;left:14px;right:14px;top:29px;height:2px;background:#202833;border-radius:2px}
 canvas{display:block;width:100%;height:32px;position:relative}
-.controls{display:grid;grid-template-columns:auto auto 1fr 1fr;gap:12px 18px;align-items:center;margin:0 0 14px}
-.white{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:12px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
-.white .mdi{font-size:20px;color:#ffd9a0}
-.white.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
-.white.off .mdi{color:var(--muted)}
-.slider{display:flex;flex-direction:column;gap:4px;min-width:0}
-.slider label{display:flex;justify-content:space-between;font-size:13px;color:var(--muted)}
-.slider label b{color:var(--text);font-weight:600}
-input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:10px;border-radius:6px;background:var(--line);outline:none;margin:6px 0}
+.controls{display:grid;grid-template-columns:auto auto 1fr 1fr;gap:10px 18px;align-items:center;margin:0 0 10px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:8px 14px;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn .mdi{font-size:19px}
+.btn.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.danger{color:var(--danger)}
+.btn:disabled{opacity:.45;cursor:default}
+.btn.small{padding:5px 10px;font-size:13px;border-radius:10px}.btn.small .mdi{font-size:16px}
+#white .mdi{color:#ffd9a0}
+.slider{display:flex;flex-direction:column;gap:2px;min-width:0}
+.slider label,.lbl{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;color:var(--muted)}
+.slider label b,.lbl b{color:var(--text);font-weight:600}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:10px;border-radius:6px;background:var(--line);outline:none;margin:7px 0}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;border:2px solid #0006;box-shadow:0 1px 4px #0008;cursor:pointer}
 input[type=range]::-moz-range-thumb{width:20px;height:20px;border-radius:50%;background:#fff;border:2px solid #0006;cursor:pointer}
-#kelvin{background:linear-gradient(90deg,#ff9b3d,#ffc68a,#fff1df,#e9f1ff,#bcd6ff)}
-#bright{background:linear-gradient(90deg,#2a2f38,#fff5e6)}
-nav{display:flex;gap:8px;overflow-x:auto;padding-bottom:14px;scrollbar-width:none}nav::-webkit-scrollbar{display:none}
-nav button{flex:none;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:7px 14px;font:inherit;font-size:14px;cursor:pointer}
-nav button[aria-selected=true]{background:var(--accent);border-color:var(--accent);color:#fff}
-main{padding-top:18px;padding-bottom:40px}
-.tonight{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px;margin:0 0 14px;min-height:20px}
+.kel{background:linear-gradient(90deg,#ff8a1f,#ffc68a,#fff1df,#e9f1ff,#bcd6ff)!important}
+.bri{background:linear-gradient(90deg,#2a2f38,#fff5e6)!important}
+.acc{background:linear-gradient(90deg,#2a2f38,var(--accent))!important}
+nav.views{display:flex;gap:4px;margin:0 -4px}
+nav.views a{display:flex;align-items:center;gap:7px;padding:10px 12px;color:var(--muted);text-decoration:none;font-weight:600;border-bottom:2px solid transparent}
+nav.views a .mdi{font-size:19px}
+nav.views a[aria-current=page]{color:var(--text);border-bottom-color:var(--accent)}
+main.wrap{padding-top:18px;padding-bottom:48px}
+.view[hidden]{display:none}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips.scroll{flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}.chips.scroll::-webkit-scrollbar{display:none}
+.chip{flex:none;display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:6px 12px;font-size:14px;cursor:pointer}
+.chip .mdi{font-size:17px;color:var(--muted)}
+.chip[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+.chip[aria-pressed=true] .mdi{color:#fff}
+.tonight{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:14px;margin:14px 0;min-height:20px}
 .tonight .mdi{font-size:18px;color:#ffb347}
-.tonight button{margin-left:auto;flex:none;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;display:flex;align-items:center;gap:6px}
-.tonight button .mdi{font-size:16px}
+.tonight .btn{margin-left:auto}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
-.look{position:relative;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:16px;padding:16px 10px 0;text-align:center;cursor:pointer;font:inherit;display:flex;flex-direction:column;align-items:center;gap:8px;overflow:hidden;min-height:112px;transition:border-color .15s,transform .15s}
+.look{position:relative;border:1px solid var(--line);background:var(--card);border-radius:16px;padding:16px 10px 0;text-align:center;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:8px;overflow:hidden;min-height:112px;transition:border-color .15s,transform .15s}
 .look:hover{border-color:var(--accent);transform:translateY(-1px)}
 .look.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
-.look .mdi{font-size:36px;line-height:1;filter:drop-shadow(0 0 8px var(--glow))}
+.look .gl{font-size:36px;line-height:1;filter:drop-shadow(0 0 8px var(--glow))}
 .look .nm{font-size:14px;font-weight:500}
-.look .mdi.multi{color:transparent!important;-webkit-background-clip:text;background-clip:text;background-size:200% 100%;filter:drop-shadow(0 0 6px var(--glow))}
-.look.on .mdi.multi{animation:drift 3s linear infinite}
+.look .gl.multi{color:transparent!important;-webkit-background-clip:text;background-clip:text;background-size:200% 100%;filter:drop-shadow(0 0 6px var(--glow))}
+.look.on .gl.multi{animation:drift 3s linear infinite}
 @keyframes drift{from{background-position:0 0}to{background-position:-100% 0}}
-@media (prefers-reduced-motion: reduce){.look.on .mdi.multi{animation:none}}
-.look .live{position:absolute;top:8px;right:10px;font-size:11px;color:var(--accent);font-weight:700;letter-spacing:.4px}
-.star{position:absolute;top:4px;left:4px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;border-radius:10px;font-size:20px;opacity:.55}
-.star:hover{opacity:1;background:#ffffff10}
-.star.on{color:var(--star);opacity:1}
-.star .mdi{font-size:20px;filter:none}
+@media (prefers-reduced-motion: reduce){.look.on .gl.multi{animation:none}}
+.look .live{position:absolute;top:12px;right:42px;font-size:11px;color:var(--accent);font-weight:700;letter-spacing:.4px}
+.corner{position:absolute;top:4px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;border-radius:10px;opacity:.55}
+.corner:hover{opacity:1;background:#ffffff10;color:var(--text)}
+.corner .mdi{font-size:19px}
+.corner.l{left:4px}.corner.r{right:4px}
+.corner.star.on{color:var(--star);opacity:1}
 .sw{display:flex;width:calc(100% + 20px);height:6px;margin-top:auto}.sw span{flex:1}
 .hint{color:var(--muted);font-size:13px;margin:14px 0 0}
-.tune{position:absolute;top:4px;right:4px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;border-radius:10px;opacity:.55}
-.tune:hover{opacity:1;background:#ffffff10;color:var(--text)}
-.tune .mdi{font-size:19px;filter:none}
-.look .live{right:42px;top:12px}
-.editor{display:grid;gap:22px;max-width:760px}
-.ed-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
-.ed-head h2{margin:0;font-size:18px;font-weight:650}
-.ed-head span{color:var(--muted);font-size:14px}
-.ed-head button{border:0;background:none;color:var(--accent);font:inherit;font-size:14px;cursor:pointer;padding:0}
-.field>.lbl{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-bottom:8px}
-.field>.lbl b{color:var(--text);font-weight:600}
-.chips{display:flex;flex-wrap:wrap;gap:8px}
-.chips button{display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:999px;padding:6px 12px;font:inherit;font-size:14px;cursor:pointer}
-.chips button .mdi{font-size:17px;color:var(--muted)}
-.chips button[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
-.chips button[aria-pressed=true] .mdi{color:var(--accent)}
-.colors{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
-.cl{position:relative;width:52px;height:52px;border-radius:14px;border:2px solid #ffffff22;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#0009}
-.cl input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%;border:0;padding:0}
-.cl .x{position:absolute;top:-8px;right:-8px;width:22px;height:22px;border-radius:50%;border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:14px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;z-index:1}
-.cl .x:hover{color:var(--text)}
-.add{height:52px;border:1px dashed var(--line);background:none;color:var(--muted);border-radius:14px;padding:0 14px;font:inherit;font-size:14px;cursor:pointer;display:flex;align-items:center;gap:6px}
+.empty{color:var(--muted);border:1px dashed var(--line);border-radius:16px;padding:28px;text-align:center}
+/* Create */
+.ed{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;align-items:start}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;gap:14px}
+.card h3{margin:0;font-size:15px;font-weight:650;display:flex;align-items:center;gap:8px}
+.card h3 .mdi{color:var(--muted);font-size:19px}
+.card h3 .sp{flex:1}
+.colors{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.cl{position:relative;width:48px;height:48px;border-radius:13px;border:2px solid #ffffff22;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#0009;cursor:pointer;padding:0}
+.cl.sel{outline:3px solid var(--accent);outline-offset:2px}
+.add{height:48px;border:1px dashed var(--line);background:none;color:var(--muted);border-radius:13px;padding:0 12px;font-size:14px;cursor:pointer;display:flex;align-items:center;gap:6px}
 .add:hover{color:var(--text);border-color:var(--muted)}
 .add:disabled{opacity:.4;cursor:default}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:18px}
-.check{display:flex;align-items:center;gap:8px;font-size:14px;margin-top:4px;color:var(--muted);cursor:pointer}
-.prev{background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:14px}
-.prev canvas{height:26px}
-.go{justify-self:start;display:flex;align-items:center;gap:8px;border:0;background:var(--accent);color:#fff;border-radius:12px;padding:11px 22px;font:inherit;font-weight:650;cursor:pointer}
-.go .mdi{font-size:20px}
-.muted{color:var(--muted);font-size:13px;margin:8px 0 0}
-#speed{background:linear-gradient(90deg,#2a2f38,var(--accent))}
-@media (max-width:620px){.two{grid-template-columns:1fr}}
-.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006}
+.selpanel{border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:10px;background:var(--panel)}
+.selrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.selrow input[type=text]{width:96px;background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:6px 8px;font:inherit;font-family:ui-monospace,monospace}
+.picker{position:relative;width:40px;height:34px;border-radius:9px;border:1px solid var(--line);overflow:hidden}
+.picker input{position:absolute;inset:-8px;width:60px;height:52px;border:0;padding:0;cursor:pointer}
+.dots{display:flex;flex-wrap:wrap;gap:7px}
+.dot{width:30px;height:30px;border-radius:50%;border:2px solid #ffffff22;cursor:pointer;padding:0}
+.dot.k{border-radius:9px;font-size:10px;font-weight:700;color:#0009;border-color:#0002}
+.pal{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:5px 10px 5px 6px;cursor:pointer;font-size:13px;flex:none}
+.pal .bar{display:flex;width:44px;height:16px;border-radius:5px;overflow:hidden}.pal .bar span{flex:1}
+.prev{background:#06080b;border:1px solid #1b222c;border-radius:12px;padding:12px}
+.prev canvas{height:24px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row .grow{flex:1}
+.switch{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px;user-select:none}
+.switch input{width:38px;height:22px;appearance:none;-webkit-appearance:none;background:var(--line);border-radius:999px;position:relative;cursor:pointer;margin:0;transition:background .15s}
+.switch input::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
+.switch input:checked{background:var(--accent)}.switch input:checked::after{left:19px}
+.namein{flex:1;min-width:140px;background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:8px 10px;font:inherit}
+.muted{color:var(--muted);font-size:13px;margin:0}
+.stick{position:sticky;top:12px}
+/* Settings */
+.zones{display:grid;grid-template-columns:repeat(20,1fr);gap:4px}
+.z{aspect-ratio:1;border-radius:6px;border:1px solid var(--line);background:var(--panel);font-size:10px;color:var(--muted);cursor:pointer;padding:0;display:flex;align-items:flex-end;justify-content:center;position:relative;overflow:hidden}
+.z i{position:absolute;inset:3px 3px 13px;border-radius:4px}
+.z.dark{background:repeating-linear-gradient(45deg,#000,#000 4px,#1a1a1a 4px,#1a1a1a 8px);color:#bbb}
+.z.dark i{opacity:0}
+.sets{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px;align-items:start}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006;z-index:9}
 .toast.show{opacity:1}
-@media (max-width:620px){.controls{grid-template-columns:1fr 1fr}.white{justify-content:center}}
-@media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}.top{flex-direction:column;gap:2px}}
+@media (max-width:860px){.ed{grid-template-columns:1fr}.stick{position:static}}
+@media (max-width:640px){header{position:static}.controls{grid-template-columns:1fr 1fr}nav.views a span{display:none}nav.views{justify-content:space-around}.zones{grid-template-columns:repeat(10,1fr)}}
+@media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}}
 </style></head><body>
 <header><div class="wrap">
   <div class="top"><h1>Eave lights</h1><div class="now" id="now">Loading…</div></div>
   <div class="house"><canvas id="strip" aria-label="Live view of the lights"></canvas></div>
   <div class="controls">
-    <button class="white" id="white" title="Plain white at the warmth and brightness below"><i class="mdi mdi-white-balance-sunny"></i>White</button>
-    <button class="white off" id="off" title="Turn the lights off"><i class="mdi mdi-power"></i>Off</button>
-    <div class="slider"><label for="kelvin">Warmth <b id="kv">2700 K</b></label><input id="kelvin" type="range" min="2200" max="6500" step="100" value="2700"></div>
-    <div class="slider"><label for="bright">Brightness <b id="bv">80%</b></label><input id="bright" type="range" min="1" max="100" step="1" value="80"></div>
+    <button class="btn" id="white" title="Plain white at the warmth and brightness here"><i class="mdi mdi-white-balance-sunny"></i>White</button>
+    <button class="btn" id="power" title="Turn the lights off"><i class="mdi mdi-power"></i><span>Off</span></button>
+    <div class="slider"><label for="kelvin">Warmth <b id="kv">2700 K</b></label><input id="kelvin" class="kel" type="range" min="2200" max="6500" step="100" value="2700"></div>
+    <div class="slider"><label for="bright">Brightness <b id="bv">80%</b></label><input id="bright" class="bri" type="range" min="1" max="100" step="1" value="80"></div>
   </div>
-  <nav id="tabs" role="tablist"></nav>
+  <nav class="views" aria-label="Pages">
+    <a href="#looks" data-view="looks"><i class="mdi mdi-view-grid-outline"></i><span>Looks</span></a>
+    <a href="#create" data-view="create"><i class="mdi mdi-tune-variant"></i><span>Create</span></a>
+    <a href="#mine" data-view="mine"><i class="mdi mdi-bookmark-multiple-outline"></i><span>My looks</span></a>
+    <a href="#settings" data-view="settings"><i class="mdi mdi-cog-outline"></i><span>Settings</span></a>
+  </nav>
 </div></header>
-<main class="wrap"><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div><p class="hint" id="hint"></p></main>
+<main class="wrap">
+  <section class="view" id="v-looks"><div class="chips scroll" id="groups" role="tablist"></div><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div><p class="hint" id="hint"></p></section>
+  <section class="view" id="v-create" hidden></section>
+  <section class="view" id="v-mine" hidden></section>
+  <section class="view" id="v-settings" hidden></section>
+</main>
 <div class="toast" id="toast" role="status"></div>
 <script>
-const FALLBACK={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant"};
-let data=null,tab=null,current="",version=null,dragging=null;
+const ICON={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",pattern:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant"};
+const SPEEDS=[["Crawl",0.1],["Slow",0.35],["Easy",0.65],["Normal",1],["Brisk",1.6],["Fast",2.5],["Very fast",4],["Turbo",7],["Max",10]];
+const PALETTES=[["Christmas",["#ff0000","#00c040"]],["Old-fashioned",["#ff0000","#00c040","#0040ff","#ff8000","#ffc000"]],["Candy cane",["#ff0000","white"]],["Icy",["#a0d8ff","white","#4080ff"]],["Winter",["#0040ff","#a0d8ff","white"]],
+  ["New Year",["#ffc000","white","#c0c0ff"]],["Valentine's",["#ff0040","#ff60a0","white"]],["St. Patrick's",["#00c040","#80ff40","#ffc000"]],["Easter",["#ffb0d0","#b0e0ff","#fff0a0","#c0ffc0"]],["Fourth of July",["#ff0000","white","#0030ff"]],
+  ["Halloween",["#ff6000","#8000ff","#40ff00"]],["Fall",["#ff6a00","#c03000","#ffb000"]],["Hanukkah",["#0040ff","white"]],["Mardi Gras",["#8000ff","#00c040","#ffc000"]],
+  ["Ocean",["#0030ff","#00a0ff","#00ffd0"]],["Sunset",["#ff2000","#ff6000","#ff00a0","#8000ff"]],["Forest",["#00c040","#008020","#80ff40"]],["Rainbow",["#ff0000","#ff8000","#ffe000","#00c040","#00a0ff","#0030ff","#8000ff"]],
+  ["Warm whites",[2200,2700,3500]],["Cool whites",[4000,5000,6500]]];
+const QUICK=["#ff0000","#ff4000","#ff8000","#ffb000","#ffe000","#a0ff00","#00c040","#00ffa0","#00e0ff","#00a0ff","#0040ff","#4000ff","#8000ff","#d000ff","#ff00c0","#ff4f8a","#ffb0d0","white"];
+const KELVINS=[2200,2700,3000,4000,5000,6500];
+let data=null,view=null,group=null,current="",curCmd=null,whiteOn=false,lightsOff=false,version=null,dragging=null,lastFrame=null;
 const $=id=>document.getElementById(id);
-function toast(t){const el=$("toast");el.textContent=t;el.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove("show"),2500)}
-function names(){return ["Favorites"].concat(data.groups.map(g=>g.name),["Custom"])}
-function pick(n){tab=n;try{localStorage.setItem("fx-tab",n)}catch(e){}history.replaceState(null,"","#"+encodeURIComponent(n));tabs();grid()}
-function tabs(){
-  const ns=names();
-  if(!tab){const h=decodeURIComponent(location.hash.slice(1));let saved=null;try{saved=localStorage.getItem("fx-tab")}catch(e){}tab=ns.includes(h)?h:ns.includes(saved)?saved:"Favorites"}
-  $("tabs").replaceChildren(...ns.map(n=>{const b=document.createElement("button");b.textContent=n;b.setAttribute("role","tab");b.setAttribute("aria-selected",n===tab);b.onclick=()=>pick(n);return b}));
-  const sel=$("tabs").querySelector("[aria-selected=true]");if(sel)sel.scrollIntoView({block:"nearest",inline:"nearest"});
-}
-function mainColor(l){const sw=l.swatch||[];return sw.find(c=>!/^#?f[0-9a-f]{5}$|white/i.test(c))||sw[0]||"var(--accent)"}
-function grid(){
-  if(tab==="Custom"){editor();return}
-  const all=data.groups.flatMap(g=>g.looks), stars=new Set(data.stars||[]);
-  const list=tab==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):data.groups.find(g=>g.name===tab).looks;
-  $("grid").replaceChildren(...list.map(l=>{
-    const b=document.createElement("div");b.className="look"+(l.name===current?" on":"");b.setAttribute("role","button");b.tabIndex=0;b.setAttribute("aria-label",l.name);
-    const ic=document.createElement("i"),cls=(l.icon||"").startsWith("mdi:")?"mdi-"+l.icon.slice(4):(FALLBACK[l.effect]||"mdi-palette");
-    ic.className="mdi "+(l.id==="off"?"mdi-power":l.id==="normal"?"mdi-home-lightbulb":cls);
-    const c=l.id==="off"?"var(--muted)":mainColor(l);ic.style.color=c;ic.style.setProperty("--glow",c.startsWith("var")?"transparent":c+"66");
-    const sw0=l.swatch||[];
-    if(sw0.length>1){  // paint the glyph in the look's own colors: hard-edged diagonal bands, repeated so it can drift
-      const cols=sw0.concat(sw0),n=cols.length,st=cols.map((col,i)=>col+" "+(i*100/n).toFixed(2)+"% "+((i+1)*100/n).toFixed(2)+"%");
-      ic.classList.add("multi");ic.style.backgroundImage="linear-gradient(120deg,"+st.join(",")+")"}
-    const nm=document.createElement("span");nm.className="nm";nm.textContent=l.name;
-    const sw=document.createElement("span");sw.className="sw";(l.swatch||[]).forEach(col=>{const s=document.createElement("span");s.style.background=col;sw.append(s)});
-    b.append(ic,nm,sw);
-    if(l.id!=="off"&&l.id!=="normal"){const st=document.createElement("button");const on=stars.has(l.id);st.className="star"+(on?" on":"");st.title=on?"Remove from favorites":"Add to favorites";st.setAttribute("aria-label",st.title+": "+l.name);
-      st.innerHTML='<i class="mdi '+(on?"mdi-star":"mdi-star-outline")+'"></i>';st.onclick=e=>{e.stopPropagation();star(l)};b.append(st);
-      const tu=document.createElement("button");tu.className="tune";tu.title="Change the colors";tu.setAttribute("aria-label","Change the colors: "+l.name);
-      tu.innerHTML='<i class="mdi mdi-palette-outline"></i>';tu.onclick=e=>{e.stopPropagation();customize(l)};b.append(tu)}
-    if(l.name===current){const lv=document.createElement("span");lv.className="live";lv.textContent="ON";b.append(lv)}
-    b.onclick=()=>start(l);b.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();start(l)}};return b}));
-  const t=$("tonight");t.replaceChildren();
-  if(data.tonight){const i=document.createElement("i");i.className="mdi mdi-calendar-star";t.append(i,data.tonight.holiday+" look tonight: "+data.tonight.look);
-    if(current!==data.tonight.look){const bk=document.createElement("button");bk.innerHTML='<i class="mdi mdi-calendar-refresh"></i>';bk.append("Back to tonight's look");bk.onclick=backTonight;t.append(bk)}}
-  $("hint").textContent=tab==="Favorites"?"Favorites are the looks you star, then the ones picked most. Starred and often-picked looks also come up more on holiday nights.":"";
-}
-// ---- Custom: any movement with your own colors. Colors are "#rrggbb", "white" (soft white) or a kelvin number.
-const DEFAULT_CUSTOM={effect:"chase",colors:["#ff0000","white"],speed:1,reverse:false,block:3};
-let custom=null;
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+function icon(name){return el("i","mdi "+name)}
+function btn(label,ic,cls,fn){const b=el("button","btn"+(cls?" "+cls:""));if(ic)b.append(icon(ic));if(label)b.append(label);if(fn)b.onclick=fn;return b}
+function toast(t){const e=$("toast");e.textContent=t;e.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove("show"),2600)}
+async function post(path,body){const r=await fetch(path,{method:"POST",headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||("HTTP "+r.status));return j}
+async function act(path,body,quiet){try{const j=await post(path,body);if(!quiet)toast(j.message||"Done");return j}catch(e){toast(e.message||"Couldn't reach the engine");return null}}
+// ---- colors
 function kHex(k){const t=Math.max(1000,Math.min(40000,k))/100;const r=t<=66?255:329.7*Math.pow(t-60,-0.1332),g=t<=66?99.47*Math.log(t)-161.12:288.12*Math.pow(t-60,-0.0755),b=t>=66?255:(t<=19?0:138.52*Math.log(t-10)-305.04);
   return "#"+[r,g,b].map(v=>Math.max(0,Math.min(255,v|0)).toString(16).padStart(2,"0")).join("")}
 function norm(c){return Array.isArray(c)?"#"+c.map(v=>Math.max(0,Math.min(255,+v|0)).toString(16).padStart(2,"0")).join(""):c}
 function hexOf(c){return c==="white"?"#fff4e6":typeof c==="number"?kHex(c):c}
-function fresh(){return JSON.parse(JSON.stringify(DEFAULT_CUSTOM))}
-function saveCustom(){try{localStorage.setItem("fx-custom",JSON.stringify(custom))}catch(e){}}
-function loadCustom(){if(custom)return;try{custom=JSON.parse(localStorage.getItem("fx-custom"))}catch(e){}if(!custom||!custom.effect||!Array.isArray(custom.colors))custom=fresh()}
+function rgb(h){return [1,3,5].map(i=>parseInt(h.slice(i,i+2),16))}
+function hexRgb(a){return "#"+a.map(v=>Math.max(0,Math.min(255,Math.round(v))).toString(16).padStart(2,"0")).join("")}
+function val(h){return Math.max(...rgb(h))/255}
+function withVal(h,v){const a=rgb(h),m=Math.max(...a)||255;const f=v*255/m;return hexRgb(a.map(x=>(Math.max(...a)?x:255)*f))}
+function mixHex(a,b,f){const x=rgb(a),y=rgb(b);return hexRgb(x.map((v,i)=>v+(y[i]-v)*f))}
+function colorName(c){return c==="white"?"Soft white":typeof c==="number"?c+" K white":c.toUpperCase()}
+function dark(c){const h=hexOf(c),a=rgb(h);return (a[0]*299+a[1]*587+a[2]*114)/1000<140}
+// ---- routing (separate pages)
+const VIEWS=["looks","create","mine","settings"];
+function route(){const h=decodeURIComponent(location.hash.slice(1)),[v,...rest]=h.split("/");
+  view=VIEWS.includes(v)?v:"looks";if(view==="looks"&&rest.length)group=rest.join("/");
+  document.querySelectorAll("nav.views a").forEach(a=>a.setAttribute("aria-current",a.dataset.view===view?"page":"false"));
+  VIEWS.forEach(n=>$("v-"+n).hidden=n!==view);
+  if(!data)return;
+  if(view==="looks")renderLooks();else if(view==="create")renderCreate();else if(view==="mine")renderMine();else renderSettings()}
+window.addEventListener("hashchange",route);
+// ---- Looks
+function groupNames(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
+function allLooks(){return data.groups.flatMap(g=>g.looks)}
+function mainColor(l){const sw=l.swatch||[];return sw.find(c=>!/^#?f[0-9a-f]{5}$|white/i.test(c))||sw[0]||"var(--accent)"}
+function tile(l,opts){
+  opts=opts||{};const stars=new Set(data.stars||[]);
+  const b=el("div","look"+(l.name===current?" on":""));b.setAttribute("role","button");b.tabIndex=0;b.setAttribute("aria-label",l.name);
+  const ic=el("i","gl mdi "+((l.icon||"").startsWith("mdi:")?"mdi-"+l.icon.slice(4):(ICON[l.effect]||"mdi-palette")));
+  const c=mainColor(l);ic.style.color=c;ic.style.setProperty("--glow",c.startsWith("var")?"transparent":c+"66");
+  const sw0=l.swatch||[];
+  if(sw0.length>1){const cols=sw0.concat(sw0),n=cols.length,st=cols.map((col,i)=>col+" "+(i*100/n).toFixed(2)+"% "+((i+1)*100/n).toFixed(2)+"%");ic.classList.add("multi");ic.style.backgroundImage="linear-gradient(120deg,"+st.join(",")+")"}
+  const sw=el("span","sw");sw0.forEach(col=>{const s=el("span");s.style.background=col;sw.append(s)});
+  b.append(ic,el("span","nm",l.name),sw);
+  const on=stars.has(l.id),st=el("button","corner l star"+(on?" on":""));st.title=on?"Remove from favorites":"Add to favorites";st.setAttribute("aria-label",st.title+": "+l.name);
+  st.append(icon(on?"mdi-star":"mdi-star-outline"));st.onclick=e=>{e.stopPropagation();star(l)};b.append(st);
+  const tu=el("button","corner r");tu.title=opts.mine?"Edit":"Change it";tu.setAttribute("aria-label",tu.title+": "+l.name);tu.append(icon("mdi-tune-variant"));
+  tu.onclick=e=>{e.stopPropagation();editLook(l)};b.append(tu);
+  if(l.name===current){b.append(el("span","live","ON"))}
+  b.onclick=()=>start(l);b.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();start(l)}};return b}
+function renderLooks(){
+  const ns=groupNames();if(!ns.includes(group)){let saved=null;try{saved=localStorage.getItem("fx-group")}catch(e){}group=ns.includes(saved)?saved:"Favorites"}
+  $("groups").replaceChildren(...ns.map(n=>{const b=el("button","chip",n);b.setAttribute("role","tab");b.setAttribute("aria-pressed",n===group);
+    b.onclick=()=>{group=n;try{localStorage.setItem("fx-group",n)}catch(e){}history.replaceState(null,"","#looks/"+encodeURIComponent(n));renderLooks()};return b}));
+  const all=allLooks(),list=group==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):(data.groups.find(g=>g.name===group)||{looks:[]}).looks;
+  $("grid").replaceChildren(...list.map(l=>tile(l,{mine:group==="My looks"})));
+  const t=$("tonight");t.replaceChildren();
+  if(data.tonight){t.append(icon("mdi-calendar-star"),data.tonight.holiday+" look tonight: "+data.tonight.look);
+    if(current!==data.tonight.look)t.append(btn("Back to tonight's look","mdi-calendar-refresh","small",()=>act("tonight")))}
+  $("hint").textContent=group==="Favorites"?"Favorites are the looks you star, then the ones picked most. Tap the sliders icon on any look to change its colors and speed.":"";
+}
+async function start(l){if(l.confirm&&!confirm(l.confirm))return;toast("Starting "+l.name+"…");await act("looks/"+encodeURIComponent(l.id))}
+async function star(l){const j=await act("stars/"+encodeURIComponent(l.id));if(j){await loadLooks();route()}}
+// ---- Create
+let ed=null,sel=0,liveTimer=null;
 function info(id){return (data.effects||[]).find(e=>e.id===id)||{id,name:id,colors:true}}
-function customize(l){
-  const sp=Number(l.speed??1);
-  custom={effect:l.effect==="pattern"?"static":l.effect,colors:(l.colors||[]).map(norm).slice(0,8),speed:Math.abs(sp)||1,reverse:sp<0,block:l.block??3,base:l.id,baseName:l.name};
-  saveCustom();pick("Custom");scrollTo(0,0)}
-function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
-function field(label,value){const f=el("div","field"),l=el("div","lbl");l.append(label);if(value!=null){const b=el("b",null,value);l.append(b)}f.append(l);return f}
-function editor(){
-  loadCustom();$("tonight").replaceChildren();$("hint").textContent="";
-  const c=custom,eff=info(c.effect),redo=()=>{saveCustom();editor()};
-  const ed=el("section","editor");ed.style.gridColumn="1/-1";
-  const hd=el("div","ed-head");hd.append(el("h2",null,"Custom look"));
-  if(c.baseName)hd.append(el("span",null,"Starting from "+c.baseName));
-  const rs=el("button",null,"Start over");rs.onclick=()=>{custom=fresh();redo()};hd.append(rs);
-  const mv=field("Movement"),chips=el("div","chips");
-  (data.effects||[]).forEach(e=>{const b=el("button");b.setAttribute("aria-pressed",e.id===c.effect);const i=el("i","mdi "+(FALLBACK[e.id]||"mdi-palette"));b.append(i,e.name);b.onclick=()=>{c.effect=e.id;redo()};chips.append(b)});
+function limits(){return data.limits||{colors:12,speed:10,block:20}}
+function blank(){return {effect:"chase",colors:["#ff0000","white"],speed:1,block:3,blend:null,brightness:data.settings.brightness||80,name:"",base:""}}
+function saveEd(){try{localStorage.setItem("fx-editor",JSON.stringify(ed))}catch(e){}}
+function loadEd(){if(ed)return;try{ed=JSON.parse(localStorage.getItem("fx-editor"))}catch(e){}if(!ed||!ed.effect||!Array.isArray(ed.colors))ed=blank()}
+function fromCmd(c,base){return {effect:c.effect==="pattern"?"static":c.effect,colors:(c.colors||[]).map(norm).slice(0,limits().colors),speed:Math.abs(+(c.speed??1))||1,reverse:+(c.speed??1)<0,
+  block:c.block??3,blend:c.blend??null,brightness:c.brightness??data.settings.brightness??80,name:"",base:base||c.name||""}}
+function editLook(l){ed=fromCmd(l,l.name);if(l.id&&String(l.id).startsWith("my-"))ed.name=l.name;sel=0;saveEd();location.hash="create"}
+function liveOn(){try{return localStorage.getItem("fx-live")!=="0"}catch(e){return true}}
+function payload(){const e=ed,inf=info(e.effect);const p={effect:e.effect,speed:(e.reverse?-1:1)*e.speed,block:e.block,brightness:e.brightness};
+  if(inf.colors)p.colors=e.colors;if(e.blend!=null)p.blend=e.blend;
+  p.name=e.name||(e.base?e.base.replace(/ \(custom\)$/,"")+" (custom)":"Custom "+inf.name.toLowerCase());return p}
+function changed(redraw){saveEd();if(redraw)renderCreate();else paintPreview();
+  if(!liveOn())return;clearTimeout(liveTimer);liveTimer=setTimeout(()=>act("tweak",payload(),true),160)}
+function spToV(s){return Math.round(1000*Math.log(s/0.05)/Math.log(10/0.05))}
+function vToSp(v){const s=0.05*Math.pow(10/0.05,v/1000);return s<1?Math.round(s*100)/100:Math.round(s*10)/10}
+function defBlend(eff){return eff==="chase"||eff==="glitter"?0.2:0}
+function section(title,ic,extra){const c=el("div","card"),h=el("h3");h.append(icon(ic),title,el("span","sp"));if(extra)h.append(extra);c.append(h);return c}
+function renderCreate(){
+  loadEd();const e=ed,inf=info(e.effect),L=limits(),root=$("v-create");
+  // top bar
+  const bar=el("div","row");bar.style.marginBottom="16px";
+  const lv=el("label","switch"),cb=el("input");cb.type="checkbox";cb.checked=liveOn();cb.onchange=()=>{try{localStorage.setItem("fx-live",cb.checked?"1":"0")}catch(x){}renderCreate();if(cb.checked)act("tweak",payload())};
+  lv.append(cb,"Live: changes show on the lights as you make them");
+  bar.append(lv,el("span","grow"),btn("Load what's on","mdi-download","small",()=>{if(!curCmd){toast("No movement is running right now");return}ed=fromCmd(curCmd,curCmd.name);sel=0;saveEd();renderCreate();toast("Loaded "+curCmd.name)}),
+    btn("Start over","mdi-restore","small",()=>{ed=blank();sel=0;changed(true)}));
+  const grid=el("div","ed"),left=el("div"),right=el("div","stick");left.style.cssText="display:grid;gap:18px";right.style.display="grid";right.style.gap="18px";
+  // movement
+  const mv=section("Movement","mdi-motion-play-outline"),chips=el("div","chips");
+  (data.effects||[]).forEach(x=>{const b=el("button","chip");b.setAttribute("aria-pressed",x.id===e.effect);b.append(icon(ICON[x.id]||"mdi-palette"),x.name);b.onclick=()=>{e.effect=x.id;e.blend=null;changed(true)};chips.append(b)});
   mv.append(chips);
-  const cf=field("Colors",c.colors.length+" of 8"),row=el("div","colors");
-  c.colors.forEach((col,i)=>{
-    const t=el("label","cl"),tx=el("span",null,col==="white"?"W":typeof col==="number"?(Math.round(col/100)/10)+"K":"");
-    t.style.background=hexOf(col);t.title=col==="white"?"Soft white (tap to pick a color instead)":typeof col==="number"?col+" K white":"Tap to change";
-    const inp=el("input");inp.type="color";inp.value=hexOf(col);inp.setAttribute("aria-label","Color "+(i+1));
-    inp.oninput=()=>{c.colors[i]=inp.value;t.style.background=inp.value;tx.textContent="";paint()};inp.onchange=redo;
-    t.append(tx,inp);
-    if(c.colors.length>1){const x=el("button","x","×");x.title="Remove this color";x.setAttribute("aria-label","Remove color "+(i+1));x.onclick=e=>{e.preventDefault();c.colors.splice(i,1);redo()};t.append(x)}
-    row.append(t)});
-  const add=(icon,label,val)=>{const b=el("button","add");b.append(el("i","mdi "+icon),label);b.disabled=c.colors.length>=8;b.onclick=()=>{c.colors.push(val());redo()};return b};
-  const PICKS=["#ff0000","#00a0ff","#00c040","#ffb000","#a040ff","#ff4fa0"];
-  row.append(add("mdi-plus","Color",()=>PICKS.find(p=>!c.colors.includes(p))||"#ff0000"),add("mdi-white-balance-sunny","White",()=>"white"));
-  cf.append(row);
-  if(!eff.colors)cf.append(el("p","muted",eff.name+" makes its own colors, so these aren't used."));
-  else if(!c.colors.length)cf.append(el("p","muted","Add at least one color."));
-  const two=el("div","two");
-  const sf=field("Speed",c.speed+"×"),sp=el("input");sp.type="range";sp.id="speed";sp.min="0.25";sp.max="4";sp.step="0.25";sp.value=c.speed;
-  sp.oninput=()=>{c.speed=+sp.value;sf.querySelector("b").textContent=c.speed+"×"};sp.onchange=saveCustom;
-  const rv=el("label","check"),cb=el("input");cb.type="checkbox";cb.checked=!!c.reverse;cb.onchange=()=>{c.reverse=cb.checked;saveCustom()};rv.append(cb,"Run the other way");
-  sf.append(sp,rv);
-  const bf=field("Bulbs per color",String(c.block)),bl=el("input");bl.type="range";bl.id="block";bl.min="1";bl.max="10";bl.step="1";bl.value=c.block;
-  bl.oninput=()=>{c.block=+bl.value;bf.querySelector("b").textContent=c.block;paint()};bl.onchange=saveCustom;bf.append(bl);
-  two.append(sf,bf);
-  const pv=el("div","prev"),cv=el("canvas");cv.id="cprev";cv.setAttribute("aria-label","Preview of the colors along the eaves");pv.append(cv);
-  const go=el("button","go");go.append(el("i","mdi mdi-play"),"Start");go.onclick=startCustom;
-  ed.append(hd,mv,cf,two,pv,go);$("grid").replaceChildren(ed);paint();
+  // colors
+  const cc=section("Colors","mdi-palette-outline",el("span","muted",e.colors.length+" of "+L.colors)),row=el("div","colors");
+  if(sel>=e.colors.length)sel=Math.max(0,e.colors.length-1);
+  e.colors.forEach((col,i)=>{const t=el("button","cl"+(i===sel?" sel":""),col==="white"?"W":typeof col==="number"?(Math.round(col/100)/10)+"K":"");
+    t.style.background=hexOf(col);t.title=colorName(col);t.setAttribute("aria-label","Color "+(i+1)+": "+colorName(col));t.onclick=()=>{sel=i;renderCreate()};row.append(t)});
+  const full=e.colors.length>=L.colors;
+  const addC=el("button","add");addC.append(icon("mdi-plus"),"Add");addC.disabled=full;addC.onclick=()=>{e.colors.push(e.colors[sel]&&typeof e.colors[sel]==="string"&&e.colors[sel]!=="white"?e.colors[sel]:"#00a0ff");sel=e.colors.length-1;changed(true)};
+  row.append(addC);cc.append(row);
+  if(!inf.colors)cc.append(el("p","muted",inf.name+" makes its own colors, so these aren't used."));
+  if(e.colors.length){const c=e.colors[sel],sp=el("div","selpanel"),r1=el("div","selrow");
+    r1.append(el("b",null,"Color "+(sel+1)));
+    if(typeof c==="string"&&c!=="white"){const pk=el("label","picker"),pi=el("input");pi.type="color";pi.value=c;pk.style.background=c;pi.oninput=()=>{e.colors[sel]=pi.value;pk.style.background=pi.value;paintPreview();row.children[sel].style.background=pi.value;changed(false)};pi.onchange=()=>renderCreate();pk.append(pi);
+      const hx=el("input");hx.type="text";hx.value=c;hx.setAttribute("aria-label","Hex color");hx.onchange=()=>{const v=hx.value.trim();if(/^#?[0-9a-f]{6}$/i.test(v)){e.colors[sel]=(v[0]==="#"?v:"#"+v).toLowerCase();changed(true)}else toast("Use six hex digits, like #ff8000")};r1.append(pk,hx)}
+    else r1.append(el("span","muted",colorName(c)));
+    r1.append(el("span","grow"));
+    const mvL=btn("","mdi-chevron-left","small",()=>{if(sel>0){[e.colors[sel-1],e.colors[sel]]=[e.colors[sel],e.colors[sel-1]];sel--;changed(true)}});mvL.title="Move left";mvL.disabled=sel===0;
+    const mvR=btn("","mdi-chevron-right","small",()=>{if(sel<e.colors.length-1){[e.colors[sel+1],e.colors[sel]]=[e.colors[sel],e.colors[sel+1]];sel++;changed(true)}});mvR.title="Move right";mvR.disabled=sel===e.colors.length-1;
+    const dup=btn("","mdi-content-copy","small",()=>{e.colors.splice(sel+1,0,e.colors[sel]);sel++;changed(true)});dup.title="Duplicate";dup.disabled=full;
+    const del=btn("","mdi-delete-outline","small danger",()=>{e.colors.splice(sel,1);changed(true)});del.title="Remove";del.disabled=e.colors.length<2;
+    r1.append(mvL,mvR,dup,del);sp.append(r1);
+    if(typeof c==="string"&&c!=="white"){const vf=el("div","slider"),vl=el("label"),vb=el("b",null,Math.round(val(c)*100)+"%"),vs=el("input");vl.append("Color brightness",vb);
+      vs.type="range";vs.min="5";vs.max="100";vs.value=Math.round(val(c)*100);vs.className="bri";
+      vs.oninput=()=>{e.colors[sel]=withVal(c,vs.value/100);vb.textContent=vs.value+"%";row.children[sel].style.background=e.colors[sel];changed(false)};vs.onchange=()=>renderCreate();vf.append(vl,vs);sp.append(vf)}
+    if(typeof c==="number"){const kf=el("div","slider"),kl=el("label"),kb=el("b",null,c+" K"),ks=el("input");kl.append("True white warmth",kb);ks.type="range";ks.min="1500";ks.max="9000";ks.step="100";ks.value=c;ks.className="kel";
+      ks.oninput=()=>{e.colors[sel]=+ks.value;kb.textContent=ks.value+" K";row.children[sel].style.background=kHex(+ks.value);changed(false)};ks.onchange=()=>renderCreate();kf.append(kl,ks);sp.append(kf)}
+    const qd=el("div","dots");QUICK.forEach(q=>{const d=el("button","dot");d.style.background=hexOf(q);d.title=colorName(q);d.setAttribute("aria-label","Use "+colorName(q));d.onclick=()=>{e.colors[sel]=q;changed(true)};qd.append(d)});
+    KELVINS.forEach(k=>{const d=el("button","dot k",(k/1000)+"K");d.style.background=kHex(k);d.title=k+" K true white";d.onclick=()=>{e.colors[sel]=k;changed(true)};qd.append(d)});
+    sp.append(el("p","muted","Swap this color for:"),qd);cc.append(sp)}
+  const ops=el("div","row");
+  ops.append(btn("Reverse order","mdi-swap-horizontal","small",()=>{e.colors.reverse();sel=e.colors.length-1-sel;changed(true)}),
+    btn("Shuffle","mdi-shuffle-variant","small",()=>{for(let i=e.colors.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[e.colors[i],e.colors[j]]=[e.colors[j],e.colors[i]]}changed(true)}),
+    btn("Add gaps","mdi-dots-horizontal","small",()=>{if(e.colors.length*2>L.colors){toast("Too many colors to add gaps");return}e.colors=e.colors.flatMap(x=>[x,"#000000"]);changed(true)}));
+  cc.append(ops);
+  const pals=el("div","chips");PALETTES.forEach(([n,cols])=>{const p=el("button","pal"),bar=el("span","bar");cols.forEach(x=>{const s=el("span");s.style.background=hexOf(x);bar.append(s)});p.append(bar,n);p.onclick=()=>{e.colors=cols.slice();sel=0;changed(true)};pals.append(p)});
+  cc.append(el("p","muted","Palettes:"),pals);
+  left.append(mv,cc);
+  // motion
+  const mo=section("Speed and spacing","mdi-speedometer");
+  const sf=el("div","slider"),sl=el("label"),sb=el("b",null,e.speed+"×"),ss=el("input");sl.append("Speed",sb);ss.type="range";ss.min="0";ss.max="1000";ss.value=spToV(e.speed);ss.className="acc";
+  ss.oninput=()=>{e.speed=vToSp(+ss.value);sb.textContent=e.speed+"×";spChips.querySelectorAll(".chip").forEach(b=>b.setAttribute("aria-pressed",+b.dataset.s===e.speed));changed(false)};
+  sf.append(sl,ss);
+  const spChips=el("div","chips");SPEEDS.forEach(([n,s])=>{const b=el("button","chip",n);b.dataset.s=s;b.setAttribute("aria-pressed",s===e.speed);b.onclick=()=>{e.speed=s;changed(true)};spChips.append(b)});
+  const dir=el("label","switch"),dc=el("input");dc.type="checkbox";dc.checked=!!e.reverse;dc.onchange=()=>{e.reverse=dc.checked;changed(false)};dir.append(dc,"Run the other way");
+  const bf=el("div","slider"),bl=el("label"),bb=el("b",null,String(e.block)),bs=el("input");bl.append("Bulbs per color",bb);bs.type="range";bs.min="1";bs.max=String(L.block);bs.value=e.block;bs.className="acc";
+  bs.oninput=()=>{e.block=+bs.value;bb.textContent=e.block;changed(false)};bf.append(bl,bs);
+  const blv=e.blend==null?defBlend(e.effect):e.blend;
+  const gf=el("div","slider"),gl=el("label"),gb=el("b",null,blv?Math.round(blv*100)+"%":"Crisp"),gs=el("input");gl.append("Blend between colors",gb);gs.type="range";gs.min="0";gs.max="100";gs.value=Math.round(blv*100);gs.className="acc";
+  gs.oninput=()=>{e.blend=+gs.value/100;gb.textContent=e.blend?gs.value+"%":"Crisp";changed(false)};gf.append(gl,gs);
+  const lf=el("div","slider"),ll=el("label"),lb=el("b",null,e.brightness+"%"),ls=el("input");ll.append("Brightness",lb);ls.type="range";ls.min="1";ls.max="100";ls.value=e.brightness;ls.className="bri";
+  ls.oninput=()=>{e.brightness=+ls.value;lb.textContent=e.brightness+"%";changed(false)};lf.append(ll,ls);
+  mo.append(sf,spChips,dir,bf,gf,lf);
+  // preview + start + save
+  const pv=section("Preview","mdi-eye-outline"),pb=el("div","prev"),cv=el("canvas");cv.id="cprev";cv.setAttribute("aria-label","Preview of the colors along the eaves");pb.append(cv);
+  pv.append(pb,el("p","muted",liveOn()?"Live is on: the strip at the top shows the real lights.":"Live is off: press Start to send it to the lights."));
+  const go=btn("Start on the lights","mdi-play","primary",()=>act("tweak",payload()));
+  const sv=el("div","row"),nm=el("input");nm.className="namein";nm.placeholder="Name it to save it";nm.value=e.name||"";nm.maxLength=40;nm.oninput=()=>{e.name=nm.value;saveEd()};
+  sv.append(nm,btn("Save to My looks","mdi-bookmark-plus-outline","",async()=>{if(!nm.value.trim()){toast("Give it a name first");nm.focus();return}
+    const j=await act("mylooks",{...payload(),name:nm.value.trim()});if(j){await loadLooks()}}));
+  pv.append(go,sv);
+  right.append(mo,pv);grid.append(left,right);root.replaceChildren(bar,grid);paintPreview();
 }
-function paint(){
-  const cv=$("cprev");if(!cv)return;const c=custom,eff=info(c.effect),dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
+function paintPreview(){
+  const cv=$("cprev");if(!cv||!ed)return;const e=ed,dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
   cv.width=w*dpr;cv.height=h*dpr;const x=cv.getContext("2d");x.scale(dpr,dpr);const n=120,step=w/n,r=Math.max(1.4,Math.min(4.5,step/2.4));
+  const blend=e.blend==null?defBlend(e.effect):e.blend,cols=e.colors.map(hexOf),dk=new Set(data.settings.dark||[]);
   for(let i=0;i<n;i++){let col;
-    if(c.effect==="rainbow")col="hsl("+(i*3)+",100%,55%)";else if(c.effect==="flame")col="hsl("+(5+(i*37%30))+",100%,"+(45+(i*53%20))+"%)";
-    else if(!c.colors.length)col="#333";else col=hexOf(c.colors[Math.floor(i/c.block)%c.colors.length]);
-    x.shadowColor=col;x.shadowBlur=9;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()}
+    if(e.effect==="rainbow")col="hsl("+(i*3)+",100%,55%)";else if(e.effect==="flame")col="hsl("+(5+(i*37%30))+",100%,"+(45+(i*53%20))+"%)";
+    else if(!cols.length)col="#333";else{const xx=i/e.block,k=Math.floor(xx),a=cols[k%cols.length],f=blend>0?(xx-k-(1-blend))/blend:0;col=f>0?mixHex(a,cols[(k+1)%cols.length],Math.min(1,f)):a}
+    if(dk.has(i)||col==="#000000")continue;
+    const sc=e.brightness/100*0.75+0.25;x.globalAlpha=sc;x.shadowColor=col;x.shadowBlur=9;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()}
 }
-async function startCustom(){
-  const c=custom,eff=info(c.effect);
-  if(eff.colors&&!c.colors.length){toast("Add a color first");return}
-  const body={effect:c.effect,colors:eff.colors?c.colors:[],speed:c.reverse?-c.speed:c.speed,block:c.block,base:c.base||null};
-  toast("Starting…");
-  try{const r=await fetch("custom",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-    let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||("HTTP "+r.status));toast(j.message||"Started")}
-  catch(e){toast(e.message||"Couldn't reach the engine")}
+window.addEventListener("resize",()=>{if(view==="create")paintPreview()});
+// ---- My looks
+function renderMine(){
+  const root=$("v-mine"),g=data.groups.find(x=>x.name==="My looks"),list=g?g.looks:[];
+  const head=el("div","row");head.style.marginBottom="16px";head.append(el("p","muted","Looks you saved from Create. They work everywhere: here, the holiday stars, and Home Assistant's Look list after its next restart."),el("span","grow"),
+    btn("New look","mdi-plus","primary small",()=>{ed=blank();sel=0;saveEd();location.hash="create"}));
+  if(!list.length){const em=el("div","empty");em.append(el("p",null,"Nothing saved yet."),el("p","muted","Make something on Create, give it a name and press Save to My looks."));root.replaceChildren(head,em);return}
+  const gr=el("div","grid");list.forEach(l=>{const t=tile(l,{mine:true});const d=el("button","corner");d.style.cssText="top:auto;bottom:10px;right:4px";d.title="Delete";d.setAttribute("aria-label","Delete "+l.name);d.append(icon("mdi-delete-outline"));
+    d.onclick=async ev=>{ev.stopPropagation();if(!confirm("Delete "+l.name+"?"))return;if(await act("mylooks/"+encodeURIComponent(l.id)+"/delete")){await loadLooks();renderMine()}};t.append(d);gr.append(t)});
+  root.replaceChildren(head,gr)}
+// ---- Settings
+let pendingDark=null;
+function renderSettings(){
+  const s=data.settings,root=$("v-settings"),wrap=el("div","sets");
+  if(!pendingDark)pendingDark=new Set(s.dark);
+  const dz=section("Always-dark bulbs","mdi-lightbulb-off-outline");dz.style.gridColumn="1/-1";
+  dz.append(el("p","muted","Tap bulbs to keep them dark in every look and in White (for windows, gaps or awkward corners). Bulb 0 is at the start of the run."));
+  const zg=el("div","zones");zg.id="zonegrid";
+  for(let i=0;i<s.zones;i++){const b=el("button","z"+(pendingDark.has(i)?" dark":""),String(i));b.append(el("i"));b.title="Bulb "+i+(pendingDark.has(i)?" (dark)":"");
+    b.onclick=()=>{pendingDark.has(i)?pendingDark.delete(i):pendingDark.add(i);b.classList.toggle("dark",pendingDark.has(i));dirty()};zg.append(b)}
+  const dr=el("div","row"),cnt=el("span","muted");const dirty=()=>{const same=[...pendingDark].sort((a,b)=>a-b).join()===s.dark.join();save.disabled=same;cnt.textContent=pendingDark.size+" dark"+(same?"":" (not saved)")};
+  const save=btn("Save dark bulbs","mdi-content-save-outline","primary small",async()=>{const d=[...pendingDark].sort((a,b)=>a-b);if(await act("settings",{dark:d})){s.dark=d;data.settings.dark=d;dirty()}});
+  dr.append(cnt,el("span","grow"),btn("Clear all","mdi-close","small",()=>{pendingDark.clear();renderSettings();}),save);dz.append(zg,dr);dirty();
+  const lk=section("Looks","mdi-palette-outline");
+  const cf=el("div","slider"),cl=el("label"),cb=el("b",null,s.crossfade+" s"),cs=el("input");cl.append("Fade between looks",cb);cs.type="range";cs.min="0";cs.max="5";cs.step="0.5";cs.value=s.crossfade;cs.className="acc";
+  cs.oninput=()=>{cb.textContent=cs.value==="0"?"Cut":cs.value+" s"};cs.onchange=async()=>{if(await act("settings",{crossfade:+cs.value}))s.crossfade=+cs.value};cf.append(cl,cs);
+  const bf=el("div","slider"),bl=el("label"),bb=el("b",null,s.brightness+"%"),bs=el("input");bl.append("Starting brightness for looks",bb);bs.type="range";bs.min="1";bs.max="100";bs.value=s.brightness;bs.className="bri";
+  bs.oninput=()=>{bb.textContent=bs.value+"%"};bs.onchange=async()=>{if(await act("settings",{brightness:+bs.value}))s.brightness=+bs.value};bf.append(bl,bs);
+  const wf=el("div","slider"),wl=el("label"),wb=el("b",null,s.white_k+" K"),ws=el("input");wl.append("White button warmth",wb);ws.type="range";ws.min="2200";ws.max="6500";ws.step="100";ws.value=s.white_k;ws.className="kel";
+  ws.oninput=()=>{wb.textContent=ws.value+" K"};ws.onchange=async()=>{if(await act("settings",{white_k:+ws.value}))s.white_k=+ws.value};wf.append(wl,ws);
+  lk.append(cf,bf,wf);
+  const ab=section("About","mdi-information-outline");
+  ab.append(el("p","muted",s.mode==="direct"?"This page runs the lights directly. Home Assistant can still start looks, run sunset and sunrise, and use the person spotlight over MQTT; after the spotlight the lights go back to whatever was on here.":"Home Assistant mode: looks are started by Home Assistant's scripts, so live changes from Create apply but Home Assistant keeps its own memory of the last look."),
+    el("p","muted",s.zones+" bulbs · "+(data.effects||[]).length+" movements · "+allLooks().length+" looks"));
+  wrap.append(dz,lk,ab);root.replaceChildren(wrap);
 }
-window.addEventListener("resize",()=>{if(tab==="Custom")paint()});
-async function post(path){const r=await fetch(path,{method:"POST"});let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||("HTTP "+r.status));return j}
-async function start(l){
-  if(l.confirm&&!confirm(l.confirm))return;
-  toast("Starting "+l.name+"…");
-  try{toast((await post("looks/"+encodeURIComponent(l.id))).message||"Started")}catch(e){toast(e.message||"Couldn't reach the engine")}
-}
-async function backTonight(){
-  toast("Starting "+data.tonight.look+"…");
-  try{toast((await post("tonight")).message||"Started")}catch(e){toast(e.message||"Couldn't reach the engine")}
-}
-async function star(l){
-  try{const j=await post("stars/"+encodeURIComponent(l.id));data=await (await fetch("looks.json",{cache:"no-store"})).json();grid();toast(j.message)}catch(e){toast(e.message)}
-}
-async function loadLooks(){data=await (await fetch("looks.json",{cache:"no-store"})).json()}
+// ---- top controls
 function showK(){$("kv").textContent=$("kelvin").value+" K"} function showB(){$("bv").textContent=$("bright").value+"%"}
-$("kelvin").oninput=()=>{dragging="k";showK()};$("bright").oninput=()=>{dragging="b";showB()};
-$("kelvin").onchange=async()=>{dragging=null;try{toast((await post("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)).message)}catch(e){toast(e.message)}};
-$("bright").onchange=async()=>{dragging=null;try{toast((await post("brightness?value="+$("bright").value)).message)}catch(e){toast(e.message)}};
-$("off").onclick=async()=>{try{toast((await post("looks/off")).message)}catch(e){toast(e.message)}};
-$("white").onclick=async()=>{try{toast((await post("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)).message)}catch(e){toast(e.message)}};
+$("kelvin").oninput=()=>{dragging="k";showK()};$("bright").oninput=()=>{dragging="b";showB();if(curCmd){clearTimeout(showB.t);showB.t=setTimeout(()=>act("brightness?value="+$("bright").value,null,true),150)}};
+$("kelvin").onchange=()=>{dragging=null;act("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value)};
+$("bright").onchange=()=>{dragging=null;act("brightness?value="+$("bright").value)};
+$("white").onclick=()=>act("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value);
+$("power").onclick=()=>lightsOff?act("resume"):act("looks/off");
 function draw(f){
   const c=$("strip"),dpr=window.devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
   const x=c.getContext("2d");x.scale(dpr,dpr);x.clearRect(0,0,w,h);const n=f.zones.length||120,step=w/n,r=Math.max(1.4,Math.min(4.5,step/2.4));
   f.zones.forEach((col,i)=>{if(col==="#000000")return;x.shadowColor=col;x.shadowBlur=10;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()});
+  if(view==="settings"){const g=$("zonegrid");if(g)f.zones.forEach((col,i)=>{const b=g.children[i];if(b)b.querySelector("i").style.background=col})}
 }
 async function poll(){
   try{const f=await (await fetch("frame.json",{cache:"no-store"})).json();
-    if(version&&f.v&&f.v!==version){location.reload();return}  // the engine was updated: get the new page
-    version=version||f.v;draw(f);
-    const was=current;current=f.look;const now=$("now");now.replaceChildren();const b=document.createElement("b");b.textContent=f.look;
-    now.append(b,(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
-    $("white").classList.toggle("on",f.look==="Normal (white)");$("off").classList.toggle("on",f.look==="Lights off");
+    if(version&&f.v&&f.v!==version){location.reload();return}
+    version=version||f.v;lastFrame=f;draw(f);
+    const was=current;current=f.look;curCmd=f.cmd;whiteOn=f.white_on;lightsOff=f.look==="Lights off";
+    const now=$("now");now.replaceChildren();now.append(el("b",null,f.look),(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
+    $("white").classList.toggle("on",f.look==="Normal (white)");
+    const p=$("power");p.querySelector("span").textContent=lightsOff?"On":"Off";p.title=lightsOff?"Turn back on with the last look":"Turn the lights off";p.classList.toggle("on",lightsOff);
     if(dragging!=="k"&&f.kelvin&&document.activeElement!==$("kelvin")){$("kelvin").value=f.kelvin;showK()}
     if(dragging!=="b"&&f.brightness&&document.activeElement!==$("bright")){$("bright").value=f.brightness;showB()}
-    if(data&&was!==current&&tab!=="Custom")grid()}catch(e){$("now").textContent="Engine not answering"}
+    if(data&&was!==current&&(view==="looks"||view==="mine"))route()}catch(e){$("now").textContent="Engine not answering"}
   setTimeout(poll,document.hidden?3000:250);
 }
-window.addEventListener("hashchange",()=>{const h=decodeURIComponent(location.hash.slice(1));if(data&&names().includes(h)&&h!==tab){tab=h;tabs();grid()}});
-async function refresh(){try{await loadLooks();if(tab!=="Custom")grid()}catch(e){}}  // tonight's look changes at midnight
+async function loadLooks(){data=await (await fetch("looks.json",{cache:"no-store"})).json()}
+async function refresh(){try{await loadLooks();if(view==="looks"||view==="mine")route()}catch(e){}}
 setInterval(refresh,300000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh()});
-(async()=>{await loadLooks();tabs();grid();poll()})();
+(async()=>{route();await loadLooks();route();poll()})();
 </script></body></html>
 """
 
@@ -1933,6 +2386,16 @@ def start_http(widget, port, action_hosts):
                     code, msg = widget.custom(json.loads(self.rfile.read(n) or b"{}"))
                 elif path.startswith("/stars/"):
                     code, msg = widget.star(path[len("/stars/"):])
+                elif path in ("/tweak", "/mylooks", "/settings"):
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 8192:
+                        raise ValueError("body too large")
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    code, msg = {"/tweak": widget.tweak, "/mylooks": widget.save_mine, "/settings": widget.settings}[path](body)
+                elif path.startswith("/mylooks/") and path.endswith("/delete"):
+                    code, msg = widget.delete_mine(path[len("/mylooks/"):-len("/delete")])
+                elif path == "/resume":
+                    code, msg = widget.resume()
                 elif path == "/tonight":
                     code, msg = widget.tonight()
                 elif path == "/white":
@@ -2019,6 +2482,11 @@ def main():
             state.pick(look["id"])
 
     engine.on_pick = count_pick
+    looks.set_mine(state.data["mine"])
+    if state.data["settings"]:
+        engine.apply_settings(state.data["settings"])  # saved from the web page; beats the env defaults
+    engine.last_on = state.data.get("last_on")
+    engine.on_last = state.set_last_on
 
     async def runner():
         task = asyncio.create_task(engine.run())

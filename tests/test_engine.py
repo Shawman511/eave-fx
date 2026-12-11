@@ -283,10 +283,10 @@ def test_custom_look_is_checked():
     assert look["speed"] == -2 and look["block"] == 4 and look["name"] == "Candy cane waves (custom)"
     assert fx.custom_look({"effect": "rainbow"})["name"] == "Custom rainbow"
     for bad in ({"effect": "nope"}, {"effect": "chase", "colors": ["red"]}, {"effect": "chase", "colors": ["#fff"]},
-                {"effect": "chase", "colors": ["#ff0000"] * 9}, "chase"):
+                {"effect": "chase", "colors": ["#ff0000"] * 13}, "chase"):
         with pytest.raises(ValueError):
             fx.custom_look(bad, looks)
-    assert fx.custom_look({"effect": "chase", "speed": 99, "block": 0})["speed"] == 5.0
+    assert fx.custom_look({"effect": "chase", "speed": 99, "block": 0})["speed"] == 10.0
     assert all(e["id"] in fx.EFFECTS for e in fx.EFFECT_INFO)
 
 
@@ -504,3 +504,148 @@ def test_direct_mode_look_button_answers_right_away():
     t = time.monotonic()
     assert w.start("candy_cane_chase")[0] == 200
     assert time.monotonic() - t < 1.0
+
+
+def quiet(e):
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    return e
+
+
+def test_live_speed_change_keeps_the_chase_where_it_is():
+    e = quiet(engine(crossfade=0))
+    e.handle({"effect": "chase", "colors": [[255, 0, 0], [0, 0, 255]], "speed": 1, "block": 3})
+    e.t0 -= 2.0  # 2 s into the look
+    before = e.effect.frame(time.monotonic() - e.t0, 0)
+    since, eff = e.since, e.effect
+    e.tweak({"speed": 3})
+    after = e.effect.frame(time.monotonic() - e.t0, 0)
+    assert e.effect is eff and e.since == since, "same effect, no restart"
+    same = sum(abs(a[0] - b[0]) < 0.02 for a, b in zip(before, after))
+    assert same > 110, "a speed change doesn't jump the pattern"
+    e.tweak({"speed": -3})  # reverse too
+    rev = e.effect.frame(time.monotonic() - e.t0, 0)
+    assert sum(abs(a[0] - b[0]) < 0.02 for a, b in zip(after, rev)) > 110
+
+
+def test_tweak_changes_colors_and_brightness_live_and_a_new_movement_restarts():
+    e = quiet(engine())
+    looks = fx.Looks(LOOKS)
+    fx.start_look(e, looks, looks.find("candy_cane_chase"))
+    eff = e.effect
+    e.tweak({"colors": [[0, 255, 0]], "brightness": 40})
+    assert e.effect is eff and e.effect.pal[0][0] == pytest.approx(1 / 3, abs=0.01) and e.effect.bri == 0.4
+    assert e.cmd["name"] == "Candy cane chase (custom)" and e.brightness == 40
+    assert e.last_on["colors"] == [[0, 255, 0]]
+    e.tweak({"effect": "twinkle"})
+    assert isinstance(e.effect, fx.Twinkle) and e.cmd["colors"] == [[0, 255, 0]], "colors carry over"
+    assert e.cmd["name"] == "Candy cane chase (custom)"
+    e.handle({"effect": "stop"})
+    with pytest.raises(ValueError):
+        e.tweak({"speed": 2})
+    e.tweak({"effect": "flame"})
+    assert isinstance(e.effect, fx.Flame) and e.cmd["name"] == "Custom flame"
+
+
+def test_blend_turns_blocks_into_a_gradient():
+    crisp = fx.Static(8, {"colors": [[255, 0, 0], [0, 0, 255]], "block": 4})
+    smooth = fx.Static(8, {"colors": [[255, 0, 0], [0, 0, 255]], "block": 4, "blend": 1})
+    assert crisp.frame(0, 0)[2][0] == 0, "crisp: still red half way through the block"
+    assert 0.7 < smooth.frame(0, 0)[2][0] < 0.95, "blend 1: half way from red to blue"
+
+
+def test_shuffle_and_every_effect_take_live_color_changes():
+    for name, cls in fx.EFFECTS.items():
+        eff = cls(60, {"colors": [[255, 0, 0], [0, 255, 0], [0, 0, 255], "white"], "speed": 2})
+        for n in range(5):
+            eff.frame(n / 12, 1 / 12)
+        eff.update({"colors": [[255, 0, 0]], "speed": 0.1, "block": 7, "blend": 0.5, "brightness": 30})
+        for n in range(5, 30):
+            for _h, s, v, _k in eff.frame(n / 12, 1 / 12):
+                assert 0 <= s <= 1.0001 and 0 <= v <= 1.0001, name
+
+
+def test_tweak_input_is_checked():
+    assert fx.clean_tweak({"speed": 0, "block": 99, "blend": 3, "brightness": 0}) == \
+        {"speed": 0.02, "block": fx.MAX_BLOCK, "blend": 1.0, "brightness": 1}
+    assert fx.clean_tweak({"speed": -40})["speed"] == -fx.MAX_SPEED
+    for bad in ({"effect": "nope"}, {"colors": []}, {"colors": ["#12"]}, []):
+        with pytest.raises(ValueError):
+            fx.clean_tweak(bad)
+    assert fx.clean_tweak({"effect": "rainbow", "colors": []}) == {"effect": "rainbow"}
+
+
+def post_json(base, path, body=None):
+    req = urllib.request.Request(base + path, data=json.dumps(body or {}).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req).read())["message"]
+
+
+def test_http_live_tweak_my_looks_and_settings(tmp_path):
+    e = quiet(engine(crossfade=0))
+    looks = fx.Looks(LOOKS)
+    path = str(tmp_path / "s.json")
+    srv = fx.start_http(fx.Widget(e, looks, state=fx.State(path)), 18793, set())
+    try:
+        base = "http://127.0.0.1:18793"
+        post_json(base, "/tweak", {"effect": "chase", "colors": ["#ff0000", "white"], "speed": 0.5})
+        assert e.cmd["effect"] == "chase" and e.cmd["speed"] == 0.5
+        frame = json.loads(urllib.request.urlopen(base + "/frame.json").read())
+        assert frame["cmd"]["colors"] == [[255, 0, 0], "white"], "the page can load what's on into the editor"
+        post_json(base, "/tweak", {"speed": 6, "blend": 1})
+        assert e.cmd["speed"] == 6 and e.effect.blend == 1
+
+        assert post_json(base, "/mylooks", {"name": "Porch party", "effect": "chase", "colors": ["#ff0000", "white"],
+                                            "speed": 6, "blend": 1}) == "Saved Porch party to My looks."
+        assert e.cmd["name"] == "Porch party"
+        data = json.loads(urllib.request.urlopen(base + "/looks.json").read())
+        mine = data["groups"][0]
+        assert mine["name"] == "My looks" and mine["looks"][0]["id"] == "my-porch-party"
+        assert data["limits"]["colors"] == 12 and data["settings"]["dark"] == [22, 30]
+        e.handle({"effect": "stop"})
+        post_json(base, "/looks/my-porch-party")
+        assert e.cmd["name"] == "Porch party" and e.cmd["blend"] == 1 and e.cmd["speed"] == 6
+        with pytest.raises(urllib.error.HTTPError) as err:
+            post_json(base, "/mylooks", {"effect": "chase", "colors": ["#ff0000"]})
+        assert err.value.code == 400, "a saved look needs a name"
+
+        post_json(base, "/settings", {"dark": [1, 2, 500], "crossfade": 2.5, "white_k": 3000})
+        assert e.default_dark == [1, 2] and e.dark == {1, 2} and e.crossfade == 2.5 and e.white_k == 3000
+        saved = fx.State(path)
+        assert saved.data["settings"]["dark"] == [1, 2] and saved.data["mine"][0]["name"] == "Porch party"
+        e2 = quiet(engine())
+        e2.apply_settings(saved.data["settings"])
+        assert e2.default_dark == [1, 2] and e2.crossfade == 2.5
+
+        assert post_json(base, "/mylooks/my-porch-party/delete") == "Deleted."
+        assert not fx.State(path).data["mine"]
+    finally:
+        srv.shutdown()
+
+
+def test_resume_brings_back_the_last_look_even_after_a_restart(tmp_path):
+    e = quiet(engine())
+    state = fx.State(str(tmp_path / "s.json"))
+    e.on_last = state.set_last_on
+    assert not e.resume(), "nothing has been on yet"
+    e.handle({"effect": "twinkle", "colors": [[255, 0, 0]], "name": "Red twinkle"})
+    e.handle({"effect": "stop"})
+    assert e.resume() and e.cmd["name"] == "Red twinkle"
+    e.white_fade = 0
+    e.handle({"effect": "white", "kelvin": 3200, "brightness": 60})
+    e.handle({"effect": "stop"})
+    e2 = quiet(engine())
+    e2.white_fade = 0
+    e2.last_on = fx.State(str(tmp_path / "s.json")).data["last_on"]
+    assert e2.resume() and e2.white_on and e2.white_k == 3200 and e2.white_b == 60
+
+
+def test_mqtt_resume_topic(monkeypatch, tmp_path):
+    e = quiet(engine())
+    c, connect = fake_mqtt(monkeypatch, e, tmp_path)
+    connect()
+    assert "eaves/fx/resume" in c.subs
+    e.handle({"effect": "meteor", "colors": [[0, 0, 255]], "name": "Blue meteor"})
+    e.handle({"effect": "stop"})
+    msg = type("M", (), {"topic": "eaves/fx/resume", "payload": b"", "retain": False})()
+    c.on_message(c, None, msg)
+    assert e.cmd["name"] == "Blue meteor"

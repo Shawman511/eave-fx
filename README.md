@@ -34,8 +34,14 @@ zones). The light fades between frames, so motion looks smooth.
   each year). Picked something else? **Back to tonight's look** puts the calendar's pick back on.
 - **Favorites that learn**: star looks on the web page; the most-picked looks join them automatically.
 - **One-tap White** with warmth (kelvin) and brightness sliders; brightness also dims a running effect.
-- **Your own colors on any movement**: the Custom tab (or the palette button on any look) lets you pick
-  the movement, up to 8 colors (or soft white), speed, direction and bulbs per color, with a preview.
+- **Create, live**: the Create page (or the sliders button on any look) changes the look on the lights
+  as you drag, without restarting it: the movement, up to 12 colors (any color, soft white, or true
+  white at any kelvin, each with its own brightness), 20 palettes, speed from 0.05× to 10× with
+  presets, direction, bulbs per color (1-20) and how much the colors blend into each other.
+- **My looks**: name what you made and save it; saved looks sit with the built-in ones (star them,
+  start them from Home Assistant).
+- **Settings on the page**: tap bulbs to make them always-dark, set the fade between looks, the
+  starting brightness and the White warmth. Kept in the state file, so they survive restarts.
 - **Dark zones** stay dark in every effect.
 - **Crossfade** between looks, including from whatever the light was showing before.
 - **Home Assistant** through MQTT discovery: a Look select, brightness, tonight's holiday look,
@@ -45,7 +51,8 @@ zones). The light fades between frames, so motion looks smooth.
   homelab dashboards.
 - **Overlay**: hold some zones at one color for a while on top of the running effect (a welcome
   light when someone gets home).
-- **Survives restarts**: it picks the running look back up after a redeploy.
+- **Survives restarts**: it picks the running look back up after a redeploy, and `resume` turns the
+  lights back on with whatever was last on (for a person spotlight or sunset automation).
 - One Python file, two dependencies (`paho-mqtt`, `PyYAML`), about 30 MB of RAM and 2 % of a CPU core.
 
 ![The web page: a live view of the strip, a tab per group of looks, and look buttons in each look's colors](docs/images/web-desktop.png)
@@ -166,7 +173,10 @@ command-line flag (`python eave_fx.py --help`).
 | `FX_HTTP_PORT` | `8787` | Web page and widget (0 = off) |
 | `FX_HTTP_ACTION_HOSTS` | anyone | IPs allowed to press look buttons, e.g. your reverse proxy |
 | `FX_PUBLIC_URL` | | Link to the web page, shown in Home Assistant and the widget |
-| `FX_STATE` | `/data/state.json` | Stars, pick counts and recent holiday nights (the compose file keeps `/data` in a volume) |
+| `FX_STATE` | `/data/state.json` | Stars, pick counts, recent holiday nights, My looks, the last look and the Settings page (the compose file keeps `/data` in a volume) |
+
+Dark zones, fade, brightness and White warmth set on the Settings page are saved in `FX_STATE` and
+take over from `FX_DARK`, `FX_CROSSFADE`, `FX_BRIGHTNESS` and `FX_WHITE_K`.
 
 ## MQTT
 
@@ -176,6 +186,7 @@ command-line flag (`python eave_fx.py --help`).
 | `look/set` | A look's name or id |
 | `white/set` | `{"kelvin": 2700, "brightness": 80}` |
 | `holiday/start` | Start tonight's holiday look (for a sunset automation; not counted as a pick) |
+| `resume` | Back on with the last look or white that was on (after a person spotlight, or at sunset) |
 | `brightness/set` | 1-100 |
 | `overlay` | `{"zones": [0,1,2], "color": "white", "brightness": 100, "seconds": 300}` or `{"clear": true}` |
 | `state`, `look`, `brightness`, `holiday`, `status` | Retained state (`status` is the last will) |
@@ -190,7 +201,11 @@ command-line flag (`python eave_fx.py --help`).
 | `GET /frame.json` | The colors on the strip right now |
 | `GET /looks.json` | Looks by group, favorites, tonight's holiday look |
 | `POST /looks/<id>` | Start a look (also `/actions/<id>`) |
-| `POST /custom` | Start any movement with your own colors. JSON: `effect`, `colors` (`"#rrggbb"`, `"white"` or a kelvin number, up to 8), `speed` (negative reverses), `block`, optional `base` (look id it started from) |
+| `POST /custom` | Start any movement with your own colors. JSON: `effect`, `colors` (`"#rrggbb"`, `"white"` or a kelvin number, up to 12), `speed` (-10 to 10, negative reverses), `block` (1-20), `blend` (0-1), `brightness`, optional `base` (look id it started from) |
+| `POST /tweak` | Change the running look live, in place (same fields as `/custom`, any subset, plus `name`). A new `effect` starts it |
+| `POST /mylooks` | Save to My looks (JSON as `/custom` plus `name`; the same name replaces it). `POST /mylooks/<id>/delete` removes one |
+| `POST /settings` | JSON: `dark` (zone list), `crossfade` (seconds), `white_k`, `brightness` |
+| `POST /resume` | Back on with the last look or white that was on |
 | `POST /tonight` | Back to tonight's holiday look after picking another one (not counted as a pick) |
 | `POST /stars/<id>` | Star or unstar a look |
 | `POST /white?kelvin=2700&brightness=80` | Plain white |
