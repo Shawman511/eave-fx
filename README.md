@@ -24,7 +24,7 @@ zones). The light fades between frames, so motion looks smooth.
 
 ## Features
 
-- **19 effects**: fireworks, twinkle, meteor, flame, candles (flicker), chase, glitter chase, fade, rainbow,
+- **20 effects**: midnight countdown, fireworks, twinkle, meteor, flame, candles (flicker), chase, glitter chase, fade, rainbow,
   breathe, light show, wipe, scanner, ripple, marquee flash, waves, color-changing bulbs, shuffle
   and static patterns.
 - **70 ready-made looks** in one file, [`looks.yaml`](looks.yaml): candy cane, classic multicolor bulbs,
@@ -116,6 +116,7 @@ python eave_fx.py --host 192.168.1.50 --test twinkle --seconds 20 --colors '[270
 | `cycle` | Old-style color-changing bulbs: each bulb fades through the colors, a step ahead of its neighbor | 3 s per color |
 | `shuffle` | Random bulbs fade to a new color, never matching their neighbors | about 6 bulbs a second |
 | `fireworks` | Rockets burst into sparks of the colors that spread, crackle and fade; a finale volley about every 30 s | about one burst a second |
+| `countdown` | Counts down to midnight by the clock: twinkle, a fuse over the last minute, 10 blocks going out one a second, a strobe at midnight, then fireworks | |
 | `static` | A plain repeating pattern | |
 
 ## Looks

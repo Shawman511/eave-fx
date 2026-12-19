@@ -1017,10 +1017,82 @@ class Fireworks(Effect):
         return out
 
 
+class Countdown(Effect):
+    """A countdown to midnight by the house clock. Until the last minute: a twinkle that speeds up
+    over the last 5 minutes. The last minute: a fuse burns the eaves down from end to end with a
+    sparking tip. The last 10 s: the eaves are 10 blocks and one goes out each second with a
+    flash (10, 9, ... 1). Midnight: a 3 s strobe, then fireworks, extra fast for 10 minutes.
+    Started up to 30 minutes after midnight (a restart), it goes straight to the fireworks."""
+    clock = staticmethod(time.time)
+    WHITE = (0.0, 0.0, 5500, 1.0)
+
+    def __init__(self, n, cmd):
+        import datetime
+        self.tw = Twinkle(n, cmd)
+        self.fw = Fireworks(n, cmd)
+        super().__init__(n, cmd)
+        now = datetime.datetime.fromtimestamp(self.clock())
+        mid = datetime.datetime(now.year, now.month, now.day)
+        if now - mid > datetime.timedelta(minutes=30):
+            mid += datetime.timedelta(days=1)
+        self.target = mid.timestamp()
+        self.went_off = False
+
+    def update(self, cmd):
+        super().update(cmd)
+        if hasattr(self, "fw"):
+            self.tw.update(cmd)
+            self.fw.update({**cmd, "brightness": 100})
+
+    def frame(self, t, dt):
+        left = self.target - self.clock()
+        n = self.n
+        if left > 60:
+            self.tw.speed = 1.0 + 3.0 * max(0.0, 1 - (left - 60) / 240)
+            return self.tw.frame(t, dt)
+        if left > 10:  # the fuse: lit from the far end down to the burning tip
+            tip = n * (left - 10) / 50
+            tick = 0.75 + 0.25 * math.exp(-((-left) % 1.0) / 0.15)  # a soft beat each second
+            out = []
+            for i in range(n):
+                if i > tip + 0.5:
+                    out.append((0.0, 0.0, 0.0, 3500))
+                elif i > tip - 2.5:
+                    out.append((self.WHITE[0], self.WHITE[1], self.bri * random.uniform(0.6, 1.0), self.WHITE[2]))
+                else:
+                    c = self.pattern(i, t * 2)
+                    out.append((c[0], c[1], self.bri * c[3] * tick, c[2]))
+            return out[::-1]
+        if left > 0:  # 10 blocks, one fewer each second, with a flash on the second
+            secs = math.ceil(left)
+            flash = math.exp(-(secs - left) / 0.25)
+            c = self.pal[secs % len(self.pal)]
+            per = n / 10
+            out = []
+            for i in range(n):
+                k = int(i // per)
+                if k >= secs or (i % per) > per - 1.5:  # gone, or the gap between blocks
+                    out.append((0.0, 0.0, 0.0, 3500))
+                else:
+                    v = 0.45 + 0.55 * flash
+                    out.append((c[0], c[1] * (1 - 0.5 * flash), self.bri * c[3] * v, c[2]))
+            return out
+        if left > -3:  # midnight: strobe white and the colors
+            k = int(-left * 8)
+            c = self.WHITE if k % 2 == 0 else self.pal[(k // 2) % len(self.pal)]
+            return [(c[0], c[1], c[3], c[2])] * n
+        if not self.went_off and left > -60:  # open with a volley
+            self.fw.finale = t
+        self.went_off = True
+        self.fw.speed = 2.0 if left > -600 else 1.0
+        return self.fw.frame(t, dt)
+
+
 EFFECTS = {"static": Static, "pattern": Static, "chase": Chase, "fade": Fade, "twinkle": Twinkle,
            "meteor": Meteor, "flame": Flame, "flicker": Flicker, "rainbow": Rainbow, "breathe": Breathe,
            "show": Show, "wipe": Wipe, "scanner": Scanner, "glitter": Glitter, "ripple": Ripple,
-           "marquee": Marquee, "wave": Wave, "cycle": Cycle, "shuffle": Shuffle, "fireworks": Fireworks}
+           "marquee": Marquee, "wave": Wave, "cycle": Cycle, "shuffle": Shuffle, "fireworks": Fireworks,
+           "countdown": Countdown}
 
 
 def effect_label(effect):
@@ -1489,6 +1561,7 @@ EFFECT_INFO = [
     {"id": "meteor", "name": "Meteor", "colors": True}, {"id": "ripple", "name": "Ripple", "colors": True},
     {"id": "show", "name": "Light show", "colors": True}, {"id": "cycle", "name": "Color-changing bulbs", "colors": True},
     {"id": "shuffle", "name": "Shuffle", "colors": True}, {"id": "fireworks", "name": "Fireworks", "colors": True},
+    {"id": "countdown", "name": "Midnight countdown", "colors": True},
     {"id": "flicker", "name": "Candle flicker", "colors": True},
     {"id": "flame", "name": "Flame", "colors": False}, {"id": "rainbow", "name": "Rainbow", "colors": False},
 ]

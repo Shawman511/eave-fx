@@ -855,3 +855,23 @@ def test_fireworks_burst_and_spread():
         lit.append(sum(1 for _h, _s, v, _k in eff.frame(n / 12, 1 / 12) if v > 0.05))
     assert max(lit) >= 8, "a burst lights a spread of zones"
     assert min(lit) < max(lit), "and fades again"
+
+
+def test_countdown_follows_the_clock(monkeypatch):
+    import datetime
+    mid = datetime.datetime(2027, 1, 1).timestamp()
+    now = [mid - 120]
+    monkeypatch.setattr(fx.Countdown, "clock", staticmethod(lambda: now[0]))
+    eff = fx.Countdown(120, {"colors": [[255, 0, 180], [0, 220, 255]], "brightness": 80})
+    assert eff.target == mid
+
+    def lit(f):
+        return sum(1 for _h, _s, v, _k in f if v > 0.02)
+    now[0] = mid - 35  # half way down the fuse
+    assert 40 < lit(eff.frame(0, 1 / 12)) < 80
+    now[0] = mid - 3.5  # four blocks left, each 11 lit zones
+    assert lit(eff.frame(1, 1 / 12)) == 44
+    now[0] = mid + 1  # the strobe: everything full
+    assert all(v > 0.9 for _h, _s, v, _k in eff.frame(2, 1 / 12))
+    now[0] = mid + 600 * 2  # a restart 20 min after midnight still counts to this midnight
+    assert fx.Countdown(120, {}).target == mid
