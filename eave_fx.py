@@ -936,10 +936,91 @@ class Shuffle(Effect):
         return out
 
 
+class Fireworks(Effect):
+    """Rockets streak a few zones along the dark eaves and burst: a white flash, then sparks in the
+    palette's colors fly out both ways, slow down, crackle and fade. About every 30 s a finale
+    fires a rapid volley. speed 1.0 = about one burst a second."""
+    WHITE = (0.0, 0.0, 5500, 1.0)
+
+    def __init__(self, n, cmd):
+        super().__init__(n, cmd)
+        self.rockets = []  # [launch time, pos, velocity, zones left to fly]
+        self.sparks = []   # [pos, velocity, life 1..0, fade per s, color]
+        self.next = 0.0
+        self.finale = None
+
+    def launch(self, at):
+        back = random.random() < 0.5
+        self.rockets.append([at, random.uniform(0, self.n - 1), -30.0 if back else 30.0,
+                             random.uniform(3, 9)])
+
+    def burst(self, pos):
+        big = random.random() < 0.3
+        colors = random.sample(self.pal, min(len(self.pal), 2 if big else 1))
+        for dz in (-2, -1, 0, 1, 2):  # the flash
+            self.sparks.append([pos + dz, 0.0, 1.0 - 0.2 * abs(dz), 7.0, self.WHITE])
+        for _ in range(random.randint(28, 40) if big else random.randint(16, 24)):
+            v = random.uniform(4, 30 if big else 20) * random.choice((-1, 1))
+            self.sparks.append([pos, v, 1.0, random.uniform(0.5, 0.9), random.choice(colors)])
+
+    def frame(self, t, dt):
+        sp = max(0.2, abs(self.speed))
+        if self.finale is None:
+            self.finale = t + random.uniform(20, 35) / sp
+        if t >= self.next:
+            self.launch(t)
+            self.next = t + random.uniform(0.3, 1.2) / sp
+        if t >= self.finale:  # a volley, staggered over ~2 s
+            for _ in range(random.randint(6, 10)):
+                self.launch(t + random.uniform(0, 2.0))
+            self.finale = t + random.uniform(25, 40) / sp
+            self.next = t + 3.0 / sp
+        out = [(0.0, 0.0, 0.0, 3500)] * self.n
+        best = [0.0] * self.n
+
+        def put(pos, c, v, glow=True):
+            z = int(round(pos))
+            for zz, vv in ((z, v), (z - 1, v * 0.35), (z + 1, v * 0.35)) if glow else ((z, v),):
+                if 0 <= zz < self.n and vv > best[zz]:
+                    best[zz] = vv
+                    out[zz] = (c[0], c[1], vv, c[2])
+
+        live = []
+        for r in self.rockets:
+            if t < r[0]:
+                live.append(r)
+                continue
+            step = r[2] * dt
+            r[1] += step
+            r[3] -= abs(step)
+            if r[3] <= 0 or not 0 <= r[1] < self.n:
+                self.burst(min(self.n - 1, max(0.0, r[1])))
+                continue
+            put(r[1], self.WHITE, self.bri * 0.4, False)  # the rising spark, dim
+            put(r[1] - r[2] * 0.04, self.WHITE, self.bri * 0.15, False)
+            live.append(r)
+        self.rockets = live
+        drag = math.exp(-dt / 0.45)
+        keep = []
+        for s in self.sparks:
+            s[0] += s[1] * dt
+            s[1] *= drag
+            s[2] -= s[3] * dt
+            if s[2] <= 0:
+                continue
+            v = s[2] ** 1.3
+            if s[2] < 0.45 and random.random() < 0.35:  # crackle as it dies
+                v = s[2] if random.random() < 0.3 else 0.0
+            put(s[0], s[4], self.bri * v * s[4][3])
+            keep.append(s)
+        self.sparks = keep[-400:]
+        return out
+
+
 EFFECTS = {"static": Static, "pattern": Static, "chase": Chase, "fade": Fade, "twinkle": Twinkle,
            "meteor": Meteor, "flame": Flame, "flicker": Flicker, "rainbow": Rainbow, "breathe": Breathe,
            "show": Show, "wipe": Wipe, "scanner": Scanner, "glitter": Glitter, "ripple": Ripple,
-           "marquee": Marquee, "wave": Wave, "cycle": Cycle, "shuffle": Shuffle}
+           "marquee": Marquee, "wave": Wave, "cycle": Cycle, "shuffle": Shuffle, "fireworks": Fireworks}
 
 
 def effect_label(effect):
@@ -1407,7 +1488,8 @@ EFFECT_INFO = [
     {"id": "wipe", "name": "Wipe", "colors": True}, {"id": "scanner", "name": "Scanner", "colors": True},
     {"id": "meteor", "name": "Meteor", "colors": True}, {"id": "ripple", "name": "Ripple", "colors": True},
     {"id": "show", "name": "Light show", "colors": True}, {"id": "cycle", "name": "Color-changing bulbs", "colors": True},
-    {"id": "shuffle", "name": "Shuffle", "colors": True}, {"id": "flicker", "name": "Candle flicker", "colors": True},
+    {"id": "shuffle", "name": "Shuffle", "colors": True}, {"id": "fireworks", "name": "Fireworks", "colors": True},
+    {"id": "flicker", "name": "Candle flicker", "colors": True},
     {"id": "flame", "name": "Flame", "colors": False}, {"id": "rainbow", "name": "Rainbow", "colors": False},
 ]
 MAX_CUSTOM_COLORS = 12

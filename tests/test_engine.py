@@ -845,3 +845,13 @@ def test_sched_home_assistant_switches(monkeypatch, tmp_path):
     sc.delete("every-night")
     assert c.pubs[-1][0] in ("eaves/fx/schedule_next",) and \
         ("homeassistant/switch/eave_fx/sched_every_night/config", "") in c.pubs, "a deleted schedule's switch goes away"
+
+
+def test_fireworks_burst_and_spread():
+    fx.random.seed(3)
+    eff = fx.Fireworks(120, {"colors": [[255, 0, 180]], "brightness": 100})
+    lit = []
+    for n in range(12 * 6):
+        lit.append(sum(1 for _h, _s, v, _k in eff.frame(n / 12, 1 / 12) if v > 0.05))
+    assert max(lit) >= 8, "a burst lights a spread of zones"
+    assert min(lit) < max(lit), "and fades again"
