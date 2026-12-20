@@ -288,6 +288,7 @@ class Looks:
                 self.error = f"{type(exc).__name__}: {exc}"
                 log.error("looks: %s", self.error)
         self.mine = []
+        self.rotation = {}
         self._index()
         log.info("looks: %d from %s", len(self.looks), path)
 
@@ -300,6 +301,46 @@ class Looks:
         """Looks saved from the web page (State "mine"), shown first as "My looks"."""
         self.mine = [dict(l, group=MY_LOOKS) for l in mine or [] if l.get("id") and l.get("name") and l.get("effect")]
         self._index()
+
+    def set_rotation(self, rotation):
+        """Holiday rotations changed on the web page (State "rotation"): {holiday name: [look ids]}."""
+        self.rotation = {str(k): [str(x) for x in v] for k, v in (rotation or {}).items() if isinstance(v, list)}
+
+    def entry_ids(self, entry):
+        """The holiday's looks: the web page's rotation if it set one, else looks.yaml's. Only looks
+        that exist."""
+        ids = self.rotation.get(entry.get("name"))
+        if ids is None:
+            ids = entry.get("looks") or []
+        return [x for x in ids if self.find(x)]
+
+    def holidays(self, today=None):
+        """Every calendar entry with its current or next dates: [{name, start, end, active, days,
+        looks, default, edited}], in calendar order."""
+        import datetime
+        today = today or datetime.date.today()
+        out = []
+        for entry in self.calendar:
+            rng = None
+            for y in (today.year - 1, today.year, today.year + 1):
+                try:
+                    a, b = _cal_date(y, entry["from"]), _cal_date(y, entry["to"])
+                except Exception:
+                    break
+                if b < a:  # wraps the new year
+                    b = _cal_date(y + 1, entry["to"])
+                if b >= today:
+                    rng = (a, b)
+                    break
+            if not rng:
+                continue
+            a, b = rng
+            out.append({"name": entry.get("name"), "start": a.isoformat(), "end": b.isoformat(),
+                        "active": a <= today <= b, "days": max(0, (a - today).days),
+                        "looks": self.entry_ids(entry),
+                        "default": [x for x in entry.get("looks") or [] if self.find(x)],
+                        "edited": entry.get("name") in self.rotation})
+        return out
 
     def find(self, key):
         key = str(key or "").strip()
@@ -326,7 +367,7 @@ class Looks:
                 log.warning("calendar entry %r: %s", entry.get("name"), exc)
                 continue
             if hit:
-                ids = [x for x in entry.get("looks") or [] if self.find(x)]
+                ids = self.entry_ids(entry)
                 if ids:
                     return entry.get("name"), ids
         return None, []
@@ -344,7 +385,7 @@ class Looks:
                 log.warning("calendar entry %r: %s", entry.get("name"), exc)
                 continue
             if hit:
-                ids = [x for x in entry.get("looks") or [] if self.find(x)]
+                ids = self.entry_ids(entry)
                 if ids:
                     return entry.get("name"), self.find(ids[day.toordinal() % len(ids)])  # take turns, night by night
         return None, None
@@ -358,7 +399,7 @@ class State:
         self.path = path
         self.lock = threading.RLock()
         self.data = {"stars": [], "picks": {}, "nights": [], "mine": [], "settings": {}, "last_on": None,
-                     "schedules": [], "schedule_skip": None, "schedule_fired": []}
+                     "schedules": [], "schedule_skip": None, "schedule_fired": [], "rotation": {}}
         if path and os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as f:
@@ -427,6 +468,15 @@ class State:
             self.data["nights"] = sorted(nights)[-14:]
             self.save()
         return name, looks.find(lid)
+
+    def pick_tonight(self, lid, day=None):
+        """Make a look tonight's holiday look (replaces the draw for the date)."""
+        import datetime
+        key = (day or datetime.date.today()).isoformat()
+        with self.lock:
+            nights = [n for n in self.data["nights"] if isinstance(n, list) and len(n) == 2 and n[0] != key]
+            self.data["nights"] = sorted(nights + [[key, lid]])[-14:]
+            self.save()
 
     def save_mine(self, look):
         """Save (or replace, by name) a look made on the web page. -> the saved look."""
@@ -1588,6 +1638,21 @@ def clean_colors(colors):
     return out
 
 
+def live_speed(engine, value):
+    """Change the running look's speed, keeping its direction and its name (a faster Candy cane
+    chase is still Candy cane chase). -> the new speed. ValueError when no movement is running."""
+    with engine.lock:
+        cur = dict(engine.cmd) if engine.cmd else None
+    if not cur:
+        raise ValueError("nothing moving to speed up: start a look first")
+    sign = -1 if float(cur.get("speed", 1)) < 0 else 1
+    t = clean_tweak({"speed": sign * abs(float(value))})
+    if cur.get("name"):
+        t["name"] = cur["name"]
+    engine.tweak(t)
+    return t["speed"]
+
+
 def clean_tweak(body):
     """Check a partial look from the web page (any of effect, colors, speed, block, blend,
     brightness, name). Raises ValueError with a readable message."""
@@ -2308,8 +2373,7 @@ def start_mqtt(engine, args, looks, state=None, sched=None):
                 return
             if msg.topic.endswith("/speed/set"):  # live, keeps the direction
                 if engine.cmd:
-                    sign = -1 if float(engine.cmd.get("speed", 1)) < 0 else 1
-                    engine.tweak(clean_tweak({"speed": sign * abs(float(text))}))
+                    live_speed(engine, text)
                 return
             if msg.topic.endswith("/crossfade/set"):
                 change_settings(engine, state, {"crossfade": text})
@@ -2537,6 +2601,10 @@ class Widget:
             return 503, "Not connected to Home Assistant, so brightness couldn't be set."
         return 200, f"Brightness {int(float(value))}%."
 
+    def speed(self, value):
+        sp = live_speed(self.e, value)
+        return 200, f"Speed {abs(sp):g}×."
+
     def custom(self, body):
         """Start any movement with your own colors.
         body: {"effect", "colors": ["#rrggbb" | "white" | kelvin, ...], "speed", "block", "base": look id}"""
@@ -2546,6 +2614,47 @@ class Widget:
         log.info("custom look: %s %s", cmd["effect"], cmd.get("colors"))
         self._power = (0.0, None)
         return 200, f"Started {cmd['name']}."
+
+    def holiday_looks(self, name, body):
+        """Set a holiday's rotation from the web page. body: {"looks": [ids]} or {"reset": true}."""
+        entry = next((c for c in self.looks.calendar if c.get("name") == name), None)
+        if not entry:
+            return 404, "No such holiday."
+        rot = dict(self.state.data.get("rotation") or {})
+        if body.get("reset"):
+            rot.pop(name, None)
+            msg = f"{name} is back to its usual looks."
+        else:
+            ids = []
+            for x in body.get("looks") or []:
+                look = self.looks.find(x)
+                if not look or look["id"] in ("off", "normal"):
+                    raise ValueError(f"no look {x!r}")
+                if look["id"] not in ids:
+                    ids.append(look["id"])
+            if not ids:
+                raise ValueError("keep at least one look in the rotation")
+            rot[name] = ids[:40]
+            msg = f"{name}: {len(ids)} look{'s' if len(ids) != 1 else ''} in the rotation."
+        with self.state.lock:
+            self.state.data["rotation"] = rot
+            self.state.save()
+        self.looks.set_rotation(rot)
+        return 200, msg
+
+    def holiday_tonight(self, lid):
+        """Make a look tonight's holiday look and start it."""
+        holiday, _ = self.looks.holiday()
+        if not holiday:
+            return 404, "No holiday tonight."
+        look = self.looks.find(lid)
+        if not look or look["id"] in ("off", "normal"):
+            return 404, "No such look."
+        self.state.pick_tonight(look["id"])
+        if not start_look(self.e, self.looks, look, manual=False):
+            return 503, "Saved as tonight's look, but it couldn't be started."
+        self._power = (0.0, None)
+        return 200, f"{look['name']} is tonight's {holiday} look."
 
     def tonight(self):
         """Back to tonight's holiday look after a hand pick (same as sunset; not counted as a pick)."""
@@ -2652,7 +2761,8 @@ class Widget:
         return {"favorites": favs, "groups": groups, "effects": EFFECT_INFO, "settings": settings,
                 "limits": {"colors": MAX_CUSTOM_COLORS, "speed": MAX_SPEED, "block": MAX_BLOCK},
                 "stars": list(self.state.data["stars"]), "picks": dict(self.state.data["picks"]),
-                "tonight": {"holiday": holiday, "look": tonight["name"]} if tonight else None,
+                "tonight": {"holiday": holiday, "look": tonight["name"], "id": tonight["id"]} if tonight else None,
+                "holidays": self.looks.holidays(), "nights": list(self.state.data["nights"]),
                 "schedules": self.sched.as_json() if self.sched else None}
 
 
@@ -2669,7 +2779,7 @@ PAGE = r"""<!doctype html>
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 button{font:inherit;color:inherit}
 .wrap{max-width:1120px;margin:0 auto;padding:0 20px}
-header{position:sticky;top:0;z-index:3;background:var(--bg);border-bottom:1px solid var(--line)}
+header{position:sticky;top:0;z-index:3;background:var(--bg)}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:14px}
 h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px;white-space:nowrap}
 .now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -2677,7 +2787,14 @@ h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px;white-space:nowra
 .house{margin:10px 0;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:14px 14px 10px;position:relative}
 .house::before{content:"";position:absolute;left:14px;right:14px;top:29px;height:2px;background:#202833;border-radius:2px}
 canvas{display:block;width:100%;height:32px;position:relative}
-.controls{display:grid;grid-template-columns:auto auto 1fr 1fr;gap:10px 18px;align-items:center;margin:0 0 10px}
+.controls{display:grid;grid-template-columns:auto auto 1fr 1fr 1fr;gap:10px 18px;align-items:center;margin:0 0 10px}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;letter-spacing:.3px;padding:3px 10px 3px 8px;border-radius:999px;color:#fff;background:var(--holgrad);text-decoration:none;white-space:nowrap;text-shadow:0 1px 2px #0008}
+.badge .mdi{font-size:15px}
+.holline{height:3px;background:var(--holgrad,var(--line));opacity:.85}
+.spd{background:linear-gradient(90deg,#2a2f38,var(--accent))!important}
+input[type=range]:disabled{opacity:.35}
+input[type=range]:disabled::-webkit-slider-thumb{cursor:default}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:8px 14px;font-weight:600;cursor:pointer;white-space:nowrap}
 .btn .mdi{font-size:19px}
 .btn.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
@@ -2729,6 +2846,41 @@ main.wrap{padding-top:18px;padding-bottom:48px}
 .sw{display:flex;width:calc(100% + 20px);height:6px;margin-top:auto}.sw span{flex:1}
 .hint{color:var(--muted);font-size:13px;margin:14px 0 0}
 .empty{color:var(--muted);border:1px dashed var(--line);border-radius:16px;padding:28px;text-align:center}
+/* Home */
+.home{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px;align-items:start}
+.home .wide{grid-column:1/-1}
+.nowname{font-size:24px;font-weight:700;margin:0;line-height:1.2}
+.facts{display:flex;flex-wrap:wrap;gap:6px}
+.fact{font-size:12px;font-weight:600;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px 10px}
+.lnk{color:var(--accent);text-decoration:none;font-weight:600;font-size:14px;display:inline-flex;align-items:center;gap:4px}
+.lnk:hover{text-decoration:underline}
+.mini{display:flex;align-items:center;gap:12px;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:10px 12px;cursor:pointer;text-align:left;width:100%}
+.mini:hover{border-color:var(--accent)}
+.mini .gl{font-size:26px}
+.mini .tx{display:grid;min-width:0;flex:1}.mini .tx b{font-weight:650}.mini .tx span{color:var(--muted);font-size:13px}
+.mini .bar{width:64px;height:8px;border-radius:4px;display:flex;overflow:hidden;flex:none}.mini .bar span{flex:1}
+.list{display:grid;gap:8px}
+/* Holidays */
+.hcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px}
+.hcard{position:relative;border:1px solid var(--line);background:var(--card);border-radius:16px;padding:16px 16px 22px;cursor:pointer;display:grid;gap:4px;overflow:hidden;text-decoration:none;color:inherit;transition:border-color .15s,transform .15s}
+.hcard:hover{border-color:var(--accent);transform:translateY(-1px)}
+.hcard.now{border-color:transparent;box-shadow:0 0 0 2px var(--hc1) inset}
+.hcard .hn{font-size:17px;font-weight:700;display:flex;align-items:center;gap:8px}
+.hcard .hd{color:var(--muted);font-size:13px}
+.hcard .stripe{position:absolute;left:0;right:0;bottom:0;height:7px;display:flex}.hcard .stripe span{flex:1}
+.when{font-size:12px;font-weight:700;color:var(--muted)}
+.hcard.now .when{color:var(--text)}
+.hhero{border-radius:18px;padding:22px;border:1px solid var(--line);background:linear-gradient(135deg,var(--hh1) 0%,transparent 70%),var(--card);display:grid;gap:10px;margin-bottom:18px;position:relative;overflow:hidden}
+.hhero h2{margin:0;font-size:26px;display:flex;align-items:center;gap:10px}
+.hhero .stripe{position:absolute;left:0;right:0;bottom:0;height:5px;display:flex}.hhero .stripe span{flex:1}
+.crumb{display:inline-flex;align-items:center;gap:4px;color:var(--muted);text-decoration:none;font-size:14px;font-weight:600;margin-bottom:12px}
+.crumb:hover{color:var(--text)}
+.look .pill{position:absolute;left:8px;bottom:12px;font-size:10px;font-weight:800;letter-spacing:.4px;color:#fff;background:var(--accent);border-radius:999px;padding:1px 7px}
+.addlooks{display:grid;gap:12px}
+.addlooks .grp{display:grid;gap:6px}.addlooks .grp b{font-size:13px;color:var(--muted)}
+.nights{display:grid;gap:6px}
+.night{display:flex;gap:12px;align-items:center;font-size:14px;border-bottom:1px solid var(--line);padding:6px 0}
+.night .d{min-width:92px;color:var(--muted);font-variant-numeric:tabular-nums}
 /* Create */
 .ed{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:18px;align-items:start}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;gap:14px}
@@ -2792,36 +2944,40 @@ select.inp{max-width:100%}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006;z-index:9}
 .toast.show{opacity:1}
 @media (max-width:860px){.ed{grid-template-columns:1fr}.stick{position:static}.scheds{grid-template-columns:1fr}}
-@media (max-width:640px){header{position:static}.controls{grid-template-columns:1fr 1fr}nav.views a span{display:none}nav.views{justify-content:space-around}.zones{grid-template-columns:repeat(10,1fr)}}
+@media (max-width:640px){header{position:static}.controls{grid-template-columns:1fr 1fr}.controls .slider:last-child{grid-column:1/-1}nav.views a span{display:none}nav.views{justify-content:space-around}.zones{grid-template-columns:repeat(10,1fr)}}
 @media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}}
 </style></head><body>
 <header><div class="wrap">
-  <div class="top"><h1>Eave lights</h1><div class="now" id="now">Loading…</div></div>
+  <div class="top"><div class="brand"><h1>Eave lights</h1><a class="badge" id="badge" hidden></a></div><div class="now" id="now">Loading…</div></div>
   <div class="house"><canvas id="strip" aria-label="Live view of the lights"></canvas></div>
   <div class="controls">
     <button class="btn" id="white" title="Plain white at the warmth and brightness here"><i class="mdi mdi-white-balance-sunny"></i>White</button>
     <button class="btn" id="power" title="Turn the lights off"><i class="mdi mdi-power"></i><span>Off</span></button>
     <div class="slider"><label for="kelvin">Warmth <b id="kv">2700 K</b></label><input id="kelvin" class="kel" type="range" min="2200" max="6500" step="100" value="2700"></div>
     <div class="slider"><label for="bright">Brightness <b id="bv">80%</b></label><input id="bright" class="bri" type="range" min="1" max="100" step="1" value="80"></div>
+    <div class="slider"><label for="speed">Speed <b id="spv">—</b></label><input id="speed" class="spd" type="range" min="0" max="1000" step="1" value="500" disabled title="Speed of the look that's on"></div>
   </div>
   <nav class="views" aria-label="Pages">
+    <a href="#home" data-view="home"><i class="mdi mdi-home-outline"></i><span>Home</span></a>
     <a href="#looks" data-view="looks"><i class="mdi mdi-view-grid-outline"></i><span>Looks</span></a>
+    <a href="#holidays" data-view="holidays"><i class="mdi mdi-calendar-star"></i><span>Holidays</span></a>
     <a href="#create" data-view="create"><i class="mdi mdi-tune-variant"></i><span>Create</span></a>
-    <a href="#mine" data-view="mine"><i class="mdi mdi-bookmark-multiple-outline"></i><span>My looks</span></a>
     <a href="#schedules" data-view="schedules"><i class="mdi mdi-calendar-clock"></i><span>Schedules</span></a>
     <a href="#settings" data-view="settings"><i class="mdi mdi-cog-outline"></i><span>Settings</span></a>
   </nav>
-</div></header>
+</div><div class="holline"></div></header>
 <main class="wrap">
-  <section class="view" id="v-looks"><div class="chips scroll" id="groups" role="tablist"></div><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div><p class="hint" id="hint"></p></section>
+  <section class="view" id="v-home"></section>
+  <section class="view" id="v-holidays" hidden></section>
+  <section class="view" id="v-looks" hidden><div class="chips scroll" id="groups" role="tablist"></div><p class="tonight" id="tonight"></p><div class="grid" id="grid"></div><p class="hint" id="hint"></p></section>
   <section class="view" id="v-create" hidden></section>
-  <section class="view" id="v-mine" hidden></section>
   <section class="view" id="v-schedules" hidden></section>
   <section class="view" id="v-settings" hidden></section>
 </main>
 <div class="toast" id="toast" role="status"></div>
 <script>
-const ICON={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",pattern:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant"};
+const ICON={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",pattern:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant",fireworks:"mdi-firework",countdown:"mdi-timer-outline"};
+const HICON={"Christmas":"mdi-pine-tree","New Year":"mdi-party-popper","Valentine's":"mdi-heart","St. Patrick's":"mdi-clover","Easter":"mdi-egg-easter","Fourth of July":"mdi-flag","Independence Day":"mdi-flag","Halloween":"mdi-halloween","Thanksgiving":"mdi-turkey","Hanukkah":"mdi-candelabra","Mardi Gras":"mdi-drama-masks","Fall":"mdi-leaf-maple","Memorial Day":"mdi-flag-outline","Labor Day":"mdi-hammer-wrench","Mother's Day":"mdi-flower","Father's Day":"mdi-tie","Cinco de Mayo":"mdi-guitar-acoustic"};
 const SPEEDS=[["Crawl",0.1],["Slow",0.35],["Easy",0.65],["Normal",1],["Brisk",1.6],["Fast",2.5],["Very fast",4],["Turbo",7],["Max",10]];
 const PALETTES=[["Christmas",["#ff0000","#00c040"]],["Old-fashioned",["#ff0000","#00c040","#0040ff","#ff8000","#ffc000"]],["Candy cane",["#ff0000","white"]],["Icy",["#a0d8ff","white","#4080ff"]],["Winter",["#0040ff","#a0d8ff","white"]],
   ["New Year",["#ffc000","white","#c0c0ff"]],["Valentine's",["#ff0040","#ff60a0","white"]],["St. Patrick's",["#00c040","#80ff40","#ffc000"]],["Easter",["#ffb0d0","#b0e0ff","#fff0a0","#c0ffc0"]],["Fourth of July",["#ff0000","white","#0030ff"]],
@@ -2851,13 +3007,15 @@ function mixHex(a,b,f){const x=rgb(a),y=rgb(b);return hexRgb(x.map((v,i)=>v+(y[i
 function colorName(c){return c==="white"?"Soft white":typeof c==="number"?c+" K white":c.toUpperCase()}
 function dark(c){const h=hexOf(c),a=rgb(h);return (a[0]*299+a[1]*587+a[2]*114)/1000<140}
 // ---- routing (separate pages)
-const VIEWS=["looks","create","mine","schedules","settings"];
-function route(){const h=decodeURIComponent(location.hash.slice(1)),[v,...rest]=h.split("/");
-  view=VIEWS.includes(v)?v:"looks";if(view==="looks"&&rest.length)group=rest.join("/");
+const VIEWS=["home","looks","holidays","create","schedules","settings"];
+function route(){const h=decodeURIComponent(location.hash.slice(1));let [v,...rest]=h.split("/");
+  if(v==="mine"){v="looks";rest=["My looks"]}
+  view=VIEWS.includes(v)?v:"home";if(view==="looks"&&rest.length)group=rest.join("/");
   document.querySelectorAll("nav.views a").forEach(a=>a.setAttribute("aria-current",a.dataset.view===view?"page":"false"));
   VIEWS.forEach(n=>$("v-"+n).hidden=n!==view);
   if(!data)return;
-  if(view==="looks")renderLooks();else if(view==="create")renderCreate();else if(view==="mine")renderMine();else if(view==="schedules")renderSchedules(rest);else renderSettings()}
+  theme();
+  if(view==="home")renderHome();else if(view==="holidays")renderHolidays(rest.join("/"));else if(view==="looks")renderLooks();else if(view==="create")renderCreate();else if(view==="schedules")renderSchedules(rest);else renderSettings()}
 window.addEventListener("hashchange",route);
 // ---- Looks
 function groupNames(){return ["Favorites"].concat(data.groups.map(g=>g.name))}
@@ -2883,11 +3041,16 @@ function renderLooks(){
   $("groups").replaceChildren(...ns.map(n=>{const b=el("button","chip",n);b.setAttribute("role","tab");b.setAttribute("aria-pressed",n===group);
     b.onclick=()=>{group=n;try{localStorage.setItem("fx-group",n)}catch(e){}history.replaceState(null,"","#looks/"+encodeURIComponent(n));renderLooks()};return b}));
   const all=allLooks(),list=group==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):(data.groups.find(g=>g.name===group)||{looks:[]}).looks;
-  $("grid").replaceChildren(...list.map(l=>tile(l,{mine:group==="My looks"})));
+  const mine=group==="My looks";
+  $("grid").replaceChildren(...list.map(l=>{const t=tile(l,{mine});if(mine){const d=el("button","corner");d.style.cssText="top:auto;bottom:10px;right:4px";d.title="Delete";d.setAttribute("aria-label","Delete "+l.name);d.append(icon("mdi-delete-outline"));
+    d.onclick=async ev=>{ev.stopPropagation();if(!confirm("Delete "+l.name+"?"))return;if(await act("mylooks/"+encodeURIComponent(l.id)+"/delete")){await loadLooks();renderLooks()}};t.append(d)}return t}));
+  if(mine&&!list.length){const em=el("div","empty");em.style.gridColumn="1/-1";em.append(el("p",null,"Nothing saved yet."),el("p","muted","Make something on Create, give it a name and press Save to My looks."));$("grid").append(em)}
   const t=$("tonight");t.replaceChildren();
   if(data.tonight){t.append(icon("mdi-calendar-star"),data.tonight.holiday+" look tonight: "+data.tonight.look);
     if(current!==data.tonight.look)t.append(btn("Back to tonight's look","mdi-calendar-refresh","small",()=>act("tonight")))}
-  $("hint").textContent=group==="Favorites"?"Favorites are the looks you star, then the ones picked most. Tap the sliders icon on any look to change its colors and speed.":"";
+  const hint=$("hint");hint.replaceChildren(group==="Favorites"?"Favorites are the looks you star, then the ones picked most. ":group==="My looks"?"Looks you saved from Create. They work everywhere: here, holidays, schedules and Home Assistant. ":"",
+    "Change the speed of whatever's on with the Speed slider up top; the sliders icon on a look opens it in Create.");
+  if(group==="My looks"){hint.append(" ");const a=el("a","lnk","New look");a.href="#create";a.onclick=()=>{ed=blank();sel=0;saveEd()};hint.append(a)}
 }
 async function start(l){if(l.confirm&&!confirm(l.confirm))return;toast("Starting "+l.name+"…");await act("looks/"+encodeURIComponent(l.id))}
 async function star(l){const j=await act("stars/"+encodeURIComponent(l.id));if(j){await loadLooks();route()}}
@@ -2996,15 +3159,101 @@ function paintPreview(){
     const sc=e.brightness/100*0.75+0.25;x.globalAlpha=sc;x.shadowColor=col;x.shadowBlur=9;x.fillStyle=col;x.beginPath();x.arc(step*i+step/2,h/2,r,0,Math.PI*2);x.fill()}
 }
 window.addEventListener("resize",()=>{if(view==="create")paintPreview()});
-// ---- My looks
-function renderMine(){
-  const root=$("v-mine"),g=data.groups.find(x=>x.name==="My looks"),list=g?g.looks:[];
-  const head=el("div","row");head.style.marginBottom="16px";head.append(el("p","muted","Looks you saved from Create. They work everywhere: here, the holiday stars, and Home Assistant's Look list after its next restart."),el("span","grow"),
-    btn("New look","mdi-plus","primary small",()=>{ed=blank();sel=0;saveEd();location.hash="create"}));
-  if(!list.length){const em=el("div","empty");em.append(el("p",null,"Nothing saved yet."),el("p","muted","Make something on Create, give it a name and press Save to My looks."));root.replaceChildren(head,em);return}
-  const gr=el("div","grid");list.forEach(l=>{const t=tile(l,{mine:true});const d=el("button","corner");d.style.cssText="top:auto;bottom:10px;right:4px";d.title="Delete";d.setAttribute("aria-label","Delete "+l.name);d.append(icon("mdi-delete-outline"));
-    d.onclick=async ev=>{ev.stopPropagation();if(!confirm("Delete "+l.name+"?"))return;if(await act("mylooks/"+encodeURIComponent(l.id)+"/delete")){await loadLooks();renderMine()}};t.append(d);gr.append(t)});
-  root.replaceChildren(head,gr)}
+// ---- holidays: shared
+const lookById=id=>allLooks().find(l=>l.id===id);
+function swatchOf(ids){const out=[];(ids||[]).forEach(id=>{const l=lookById(id);(l&&l.swatch||[]).forEach(c=>{if(!out.includes(c))out.push(c)})});return out.length?out:["#3a4250"]}
+function hues(ids){return swatchOf(ids).filter(c=>!/^#?f[0-9a-f]{5}$|white/i.test(c))}
+function stripe(cols){const s=el("span","stripe");cols.forEach(c=>{const x=el("span");x.style.background=c;s.append(x)});return s}
+function fmtDate(iso){const d=new Date(iso+"T12:00");return MONTHS[d.getMonth()]+" "+d.getDate()}
+function range(h){return h.start===h.end?fmtDate(h.start):fmtDate(h.start)+" – "+fmtDate(h.end)}
+function whenText(h){if(h.active){const d=Math.round((new Date(h.end+"T12:00")-new Date(new Date().toDateString()+" 12:00"))/864e5);return d<=0?"Now · last night":"Now · "+(d+1)+" nights left"}return h.days===1?"Tomorrow":"In "+h.days+" days"}
+function activeHoliday(){return (data.holidays||[]).find(h=>h.active)}
+function theme(){const h=data&&activeHoliday(),root=document.documentElement,bd=$("badge");
+  if(!h){root.style.removeProperty("--holgrad");bd.hidden=true;return}
+  const c=hues(h.looks);const cols=(c.length?c:swatchOf(h.looks)).slice(0,4);
+  root.style.setProperty("--holgrad","linear-gradient(90deg,"+(cols.length>1?cols.join(","):cols[0]+","+cols[0])+")");
+  bd.hidden=false;bd.href="#holidays/"+encodeURIComponent(h.name);bd.replaceChildren(icon(HICON[h.name]||"mdi-calendar-star"),h.name)}
+function hcard(h){const a=el("a","hcard"+(h.active?" now":""));a.href="#holidays/"+encodeURIComponent(h.name);const c=hues(h.looks);a.style.setProperty("--hc1",c[0]||"var(--accent)");
+  const n=el("span","hn");const ic=icon(HICON[h.name]||"mdi-calendar-star");ic.style.color=c[0]||"var(--muted)";n.append(ic,h.name);
+  a.append(el("span","when",whenText(h)),n,el("span","hd",range(h)+" · "+h.looks.length+" look"+(h.looks.length===1?"":"s")+(h.edited?" · your picks":"")),stripe(swatchOf(h.looks)));return a}
+function mini(l,sub,fn){const b=el("button","mini");const ic=el("i","gl mdi "+((l.icon||"").startsWith("mdi:")?"mdi-"+l.icon.slice(4):(ICON[l.effect]||"mdi-palette")));ic.style.color=mainColor(l);
+  const tx=el("span","tx");tx.append(el("b",null,l.name),el("span",null,sub||""));const bar=el("span","bar");(l.swatch||[]).forEach(c=>{const x=el("span");x.style.background=c;bar.append(x)});
+  b.append(ic,tx,bar);b.onclick=fn||(()=>start(l));return b}
+// ---- Home
+function renderHome(){
+  const root=$("v-home"),g=el("div","home"),H=data.holidays||[],act0=activeHoliday();
+  // now playing
+  const nw=section("On now","mdi-play-circle-outline");const nm=el("p","nowname",current||"…");const facts=el("div","facts");
+  if(curCmd){facts.append(el("span","fact",info(curCmd.effect).name));facts.append(el("span","fact","Speed "+Math.abs(+(curCmd.speed??1))+"×"));}
+  facts.append(el("span","fact","Brightness "+$("bright").value+"%"));
+  const qs=el("div","chips");if(curCmd){[["Slower",0.6],["Normal",null],["Faster",1.6]].forEach(([n,f])=>{const b=el("button","chip");b.append(icon(f==null?"mdi-speedometer-medium":f<1?"mdi-speedometer-slow":"mdi-speedometer"),n);
+    b.onclick=async()=>{const cur=Math.abs(+(curCmd.speed??1))||1;const v=f==null?1:Math.max(0.05,Math.min(10,Math.round(cur*f*100)/100));await act("speed?value="+v)};qs.append(b)})}
+  const nb=el("div","row");if(curCmd)nb.append(btn("Change it","mdi-tune-variant","small",()=>{ed=fromCmd(curCmd,curCmd.name);sel=0;saveEd();location.hash="create"}));
+  nb.append(btn(lightsOff?"Turn on":"Turn off","mdi-power","small",()=>lightsOff?act("resume"):act("looks/off")));
+  nw.append(nm,facts);if(curCmd)nw.append(qs);nw.append(nb);
+  // tonight
+  const tn=section(act0?act0.name+" tonight":"Tonight",act0?(HICON[act0.name]||"mdi-calendar-star"):"mdi-weather-night");
+  if(act0&&data.tonight){const l=lookById(data.tonight.id);tn.append(el("p","muted",whenText(act0)+" · "+range(act0)));if(l)tn.append(mini(l,current===l.name?"On now":"Tonight's pick · tap to start"));
+    const r=el("div","row");if(l&&current!==l.name)r.append(btn("Back to tonight's look","mdi-calendar-refresh","small primary",()=>act("tonight")));const a=el("a","lnk");a.href="#holidays/"+encodeURIComponent(act0.name);a.append("All "+act0.name+" looks",icon("mdi-chevron-right"));r.append(el("span","grow"),a);tn.append(r)}
+  else{const nx=H.filter(h=>!h.active).sort((a,b)=>a.days-b.days)[0];tn.append(el("p","muted",nx?"No holiday tonight. Next up: "+nx.name+", "+whenText(nx).toLowerCase()+".":"No holiday tonight."))}
+  // schedule
+  const S=data.schedules;if(S){const nl=el("p",null,S.skip_today?"Skipping today. "+S.next:S.next);nl.style.cssText="margin:0;font-weight:600";
+    const r=el("div","row");if(S.sun)r.append(el("span","muted","Sunset "+S.sun.sunset+" · sunrise "+S.sun.sunrise));const a=el("a","lnk");a.href="#schedules";a.append("Schedules",icon("mdi-chevron-right"));r.append(el("span","grow"),a);tn.append(el("hr"),nl,r);tn.lastChild.previousSibling.previousSibling.style.cssText="border:0;border-top:1px solid var(--line);width:100%;margin:2px 0"}
+  // favorites
+  const fv=section("Favorites","mdi-star-outline");fv.classList.add("wide");const gr=el("div","grid");data.favorites.map(lookById).filter(Boolean).forEach(l=>gr.append(tile(l)));fv.append(gr);
+  // coming up
+  const up=section("Coming up","mdi-calendar-month-outline");up.classList.add("wide");const hc=el("div","hcards");
+  H.slice().sort((a,b)=>(a.active?-1:a.days)-(b.active?-1:b.days)).slice(0,4).forEach(h=>hc.append(hcard(h)));
+  const al=el("a","lnk");al.href="#holidays";al.append("Every holiday",icon("mdi-chevron-right"));up.querySelector("h3").append(al);up.append(hc);
+  g.append(nw,tn,fv,up);root.replaceChildren(g)}
+// ---- Holidays
+let adding=false;
+function renderHolidays(name){
+  const root=$("v-holidays"),H=data.holidays||[];
+  if(name){const h=H.find(x=>x.name===name);if(h)return renderHoliday(h)}
+  adding=false;
+  const head=el("div","row");head.style.marginBottom="16px";head.append(el("p","muted","Each holiday has its own looks. On its nights, sunset starts one of them, taking turns and leaning toward the ones you star and pick most. Open one to choose its looks."));
+  const hc=el("div","hcards");H.slice().sort((a,b)=>(a.active?-1:a.days)-(b.active?-1:b.days)).forEach(h=>hc.append(hcard(h)));
+  if(!H.length)hc.append(el("div","empty","No holidays in looks.yaml's calendar."));
+  root.replaceChildren(head,hc)}
+function renderHoliday(h){
+  const root=$("v-holidays"),c=hues(h.looks),inRot=new Set(h.looks);
+  const back=el("a","crumb");back.href="#holidays";back.append(icon("mdi-chevron-left"),"Holidays");
+  const hero=el("div","hhero");hero.style.setProperty("--hh1",(c[0]||"#7aa7ff")+"40");
+  const t=el("h2");const ic=icon(HICON[h.name]||"mdi-calendar-star");ic.style.color=c[0]||"var(--muted)";t.append(ic,h.name);
+  hero.append(el("span","when",whenText(h)),t,el("p","muted",range(h)+(h.start.slice(5)!==h.end.slice(5)?" · every year":"")+" · "+h.looks.length+" looks in the rotation"),stripe(swatchOf(h.looks)));
+  const hr=el("div","row");
+  if(h.active&&data.tonight){const l=lookById(data.tonight.id);if(l){hr.append(el("span",null,"Tonight: "),el("b",null,l.name));if(current!==l.name)hr.append(btn("Start it","mdi-play","small primary",()=>act("tonight")))}}
+  hr.append(el("span","grow"),btn("Surprise me","mdi-dice-5-outline","small",()=>{const ids=h.looks.filter(x=>!lookById(x)||lookById(x).name!==current);const l=lookById(ids[Math.floor(Math.random()*ids.length)]);if(l)start(l)}));
+  hero.append(hr);
+  // rotation
+  const rot=section("The rotation","mdi-sync",h.edited?btn("Back to the usual looks","mdi-restore","small",async()=>{if(await act("holiday/looks?name="+encodeURIComponent(h.name),{reset:true})){await loadLooks();route()}}):null);
+  rot.append(el("p","muted","Tap a look to start it."+(h.active?" Use the calendar icon to make it tonight's look.":"")+" The × takes it out of the rotation."));
+  const gr=el("div","grid");
+  const save=async ids=>{if(await act("holiday/looks?name="+encodeURIComponent(h.name),{looks:ids})){await loadLooks();route()}};
+  h.looks.map(lookById).filter(Boolean).forEach(l=>{const tl=tile(l);
+    const x=el("button","corner");x.style.cssText="top:auto;bottom:10px;right:4px";x.title="Take out of the rotation";x.setAttribute("aria-label","Take "+l.name+" out of the rotation");x.append(icon("mdi-close"));
+    x.onclick=e=>{e.stopPropagation();if(h.looks.length<2){toast("Keep at least one look");return}save(h.looks.filter(i=>i!==l.id))};tl.append(x);
+    if(h.active){const tn=el("button","corner");tn.style.cssText="top:auto;bottom:10px;left:4px";const on=data.tonight&&data.tonight.id===l.id;tn.title=on?"Tonight's look":"Make this tonight's look";tn.setAttribute("aria-label",tn.title+": "+l.name);tn.append(icon(on?"mdi-calendar-check":"mdi-calendar-plus"));if(on){tn.style.opacity=1;tn.style.color="var(--accent)"}
+      tn.onclick=async e=>{e.stopPropagation();if(await act("holiday/tonight?look="+encodeURIComponent(l.id))){await loadLooks();route()}};tl.append(tn)}
+    gr.append(tl)});
+  rot.append(gr);
+  const ad=btn(adding?"Done adding":"Add looks","mdi-plus","small"+(adding?" primary":""),()=>{adding=!adding;renderHoliday(h)});const ar=el("div","row");ar.append(ad);rot.append(ar);
+  if(adding){const box=el("div","addlooks");data.groups.forEach(g=>{const looks=g.looks.filter(l=>l.id!=="off");if(!looks.length)return;const gp=el("div","grp"),ch=el("div","chips");gp.append(el("b",null,g.name));
+      looks.forEach(l=>{const b=el("button","chip");b.setAttribute("aria-pressed",inRot.has(l.id));const sw=el("span","bar");sw.style.cssText="display:flex;width:22px;height:10px;border-radius:3px;overflow:hidden";(l.swatch||[]).forEach(cc=>{const x=el("span");x.style.cssText="flex:1;background:"+cc;sw.append(x)});b.append(sw,l.name);
+        b.onclick=()=>{if(inRot.has(l.id)){if(h.looks.length<2){toast("Keep at least one look");return}save(h.looks.filter(i=>i!==l.id))}else save(h.looks.concat(l.id))};ch.append(b)});gp.append(ch);box.append(gp)});rot.append(box)}
+  // history + schedule
+  const side=el("div","home");side.style.marginTop="18px";
+  const hs=section("Recent nights","mdi-history");const ns=el("div","nights");
+  const past=(data.nights||[]).filter(([d])=>d>=h.start&&d<=h.end).sort().reverse();
+  past.forEach(([d,id])=>{const l=lookById(id);const r=el("div","night");r.append(el("span","d",fmtDate(d)),el("span",null,l?l.name:id));ns.append(r)});
+  if(!past.length)ns.append(el("p","muted",h.active?"Nothing yet this year.":"Shows here during "+h.name+"."));hs.append(ns);
+  const sc=section("On a schedule","mdi-calendar-clock");const own=(data.schedules&&data.schedules.list||[]).filter(s=>s.dates&&s.dates.from<=h.end.slice(5)&&s.dates.to>=h.start.slice(5));
+  sc.append(el("p","muted","Every night's sunset already starts a "+h.name+" look. Add a schedule for these dates to change times, like on later or a special look at a set time."));
+  own.forEach(s=>{const r=el("div","step");r.append(el("span","when",runsOn(s)),el("span","what",s.name),el("span","grow"));const e2=btn("Edit","mdi-pencil-outline","small ghost",()=>{sed=JSON.parse(JSON.stringify(s));location.hash="schedules/edit/"+s.id});r.append(e2);sc.append(r)});
+  sc.append(btn("New "+h.name+" schedule","mdi-plus","small",()=>{sed={name:h.name,enabled:true,days:[],dates:{from:h.start.slice(5),to:h.end.slice(5)},steps:[{sun:"sunset",offset:0,do:"tonight"},{at:"23:30",do:"off"}]};location.hash="schedules/edit/new"}));
+  side.append(hs,sc);
+  root.replaceChildren(back,hero,rot,side)}
 // ---- Schedules
 const DAYS=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],MONTHS=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const DOS=[["look","A look"],["tonight","Tonight's holiday look (or the last look)"],["resume","The last look"],["white","White"],["off","Off"]];
@@ -3112,6 +3361,9 @@ $("kelvin").onchange=()=>{dragging=null;act("white?kelvin="+$("kelvin").value+"&
 $("bright").onchange=()=>{dragging=null;act("brightness?value="+$("bright").value)};
 $("white").onclick=()=>act("white?kelvin="+$("kelvin").value+"&brightness="+$("bright").value);
 $("power").onclick=()=>lightsOff?act("resume"):act("looks/off");
+function showS(){const sp=$("speed");$("spv").textContent=sp.disabled?"—":vToSp(+sp.value)+"×"}
+$("speed").oninput=()=>{dragging="s";showS();clearTimeout(showS.t);showS.t=setTimeout(()=>act("speed?value="+vToSp(+$("speed").value),null,true),150)};
+$("speed").onchange=()=>{dragging=null;act("speed?value="+vToSp(+$("speed").value),null,true)};
 function draw(f){
   const c=$("strip"),dpr=window.devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
   const x=c.getContext("2d");x.scale(dpr,dpr);x.clearRect(0,0,w,h);const n=f.zones.length||120,step=w/n,r=Math.max(1.4,Math.min(4.5,step/2.4));
@@ -3128,11 +3380,13 @@ async function poll(){
     const p=$("power");p.querySelector("span").textContent=lightsOff?"On":"Off";p.title=lightsOff?"Turn back on with the last look":"Turn the lights off";p.classList.toggle("on",lightsOff);
     if(dragging!=="k"&&f.kelvin&&document.activeElement!==$("kelvin")){$("kelvin").value=f.kelvin;showK()}
     if(dragging!=="b"&&f.brightness&&document.activeElement!==$("bright")){$("bright").value=f.brightness;showB()}
-    if(data&&was!==current&&(view==="looks"||view==="mine"))route()}catch(e){$("now").textContent="Engine not answering"}
+    const sp=$("speed"),moving=!!(f.cmd&&f.effect&&f.effect!=="static"&&f.effect!=="pattern");sp.disabled=!moving;sp.title=moving?"Speed of "+f.look:"Start a moving look to change its speed";
+    if(moving&&dragging!=="s"&&document.activeElement!==sp)sp.value=spToV(Math.max(0.05,Math.abs(+(f.cmd.speed??1))));showS();
+    if(data&&(was!==current||(view==="home"&&JSON.stringify(curCmd&&curCmd.speed)!==poll.sp))&&(view==="looks"||view==="home"||view==="holidays"))route();poll.sp=JSON.stringify(curCmd&&curCmd.speed)}catch(e){$("now").textContent="Engine not answering"}
   setTimeout(poll,document.hidden?3000:250);
 }
 async function loadLooks(){data=await (await fetch("looks.json",{cache:"no-store"})).json()}
-async function refresh(){try{await loadLooks();if(view==="looks"||view==="mine")route()}catch(e){}}
+async function refresh(){try{await loadLooks();if(view==="looks"||view==="home"||view==="holidays")route()}catch(e){}}
 setInterval(refresh,300000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh()});
 (async()=>{route();await loadLooks();route();poll()})();
 </script></body></html>
@@ -3212,10 +3466,19 @@ def start_http(widget, port, action_hosts):
                     code, msg = widget.resume()
                 elif path == "/tonight":
                     code, msg = widget.tonight()
+                elif path == "/holiday/looks":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 8192:
+                        raise ValueError("body too large")
+                    code, msg = widget.holiday_looks(q.get("name", ""), json.loads(self.rfile.read(n) or b"{}"))
+                elif path == "/holiday/tonight":
+                    code, msg = widget.holiday_tonight(q.get("look", ""))
                 elif path == "/white":
                     code, msg = widget.white(q.get("kelvin"), q.get("brightness"))
                 elif path == "/brightness":
                     code, msg = widget.level(q.get("value", "80"))
+                elif path == "/speed":
+                    code, msg = widget.speed(q.get("value", "1"))
                 else:
                     code, msg = 404, "not found"
             except (TypeError, ValueError) as exc:
@@ -3301,6 +3564,7 @@ def main():
 
     engine.on_pick = count_pick
     looks.set_mine(state.data["mine"])
+    looks.set_rotation(state.data.get("rotation"))
     if state.data["settings"]:
         engine.apply_settings(state.data["settings"])  # saved from the web page; beats the env defaults
     engine.last_on = state.data.get("last_on")

@@ -875,3 +875,41 @@ def test_countdown_follows_the_clock(monkeypatch):
     assert all(v > 0.9 for _h, _s, v, _k in eff.frame(2, 1 / 12))
     now[0] = mid + 600 * 2  # a restart 20 min after midnight still counts to this midnight
     assert fx.Countdown(120, {}).target == mid
+
+
+def test_holiday_rotation_dates_and_tonights_pick(tmp_path):
+    import datetime
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    looks = fx.Looks(LOOKS)
+    w = fx.Widget(e, looks, state=fx.State(str(tmp_path / "s.json")))
+    hs = {h["name"]: h for h in looks.holidays(datetime.date(2026, 12, 29))}
+    ny = hs["New Year"]
+    assert ny["active"] and ny["start"] == "2026-12-27" and ny["end"] == "2027-01-01", "wraps the new year"
+    assert not hs["Halloween"]["active"] and hs["Halloween"]["start"].startswith("2027-")
+    code, _ = w.holiday_looks("Christmas", {"looks": ["candy_cane_chase", "classic_bulbs"]})
+    assert code == 200
+    assert looks.holiday(datetime.date(2026, 12, 20)) == ("Christmas", ["candy_cane_chase", "classic_bulbs"])
+    assert fx.State(str(tmp_path / "s.json")).data["rotation"]["Christmas"] == ["candy_cane_chase", "classic_bulbs"]
+    with pytest.raises(ValueError):
+        w.holiday_looks("Christmas", {"looks": ["nope"]})
+    with pytest.raises(ValueError):
+        w.holiday_looks("Christmas", {"looks": []})
+    assert w.holiday_looks("Nope", {"looks": ["classic_bulbs"]})[0] == 404
+    w.holiday_looks("Christmas", {"reset": True})
+    assert len(looks.holiday(datetime.date(2026, 12, 20))[1]) > 2
+    looks.holiday = lambda day=None: ("Christmas", ["classic_bulbs"])
+    assert w.holiday_tonight("classic_bulbs")[0] == 200
+    assert w.state.data["nights"][-1] == [datetime.date.today().isoformat(), "classic_bulbs"]
+    assert e.cmd["name"] == "Classic bulbs"
+
+
+def test_speed_keeps_the_look_and_its_name():
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    w = fx.Widget(e, fx.Looks(LOOKS))
+    with pytest.raises(ValueError):
+        w.speed("2")
+    e.handle({"effect": "chase", "colors": [[255, 0, 0], "white"], "speed": -1, "name": "Candy cane chase"})
+    assert w.speed("2.5") == (200, "Speed 2.5×.")
+    assert e.cmd["speed"] == -2.5 and e.cmd["name"] == "Candy cane chase"

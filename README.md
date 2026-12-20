@@ -32,6 +32,14 @@ zones). The light fades between frames, so motion looks smooth.
 - **Holiday calendar**: tonight's look is drawn from the holiday's looks, weighted toward the ones you
   star and pick most, never the same two nights running (Easter and Thanksgiving dates are worked out
   each year). Picked something else? **Back to tonight's look** puts the calendar's pick back on.
+- **A page per holiday**: each holiday's dates, how many nights are left, tonight's pick and the
+  nights before it. Add or remove looks from its rotation (kept in the state file, looks.yaml stays as
+  it is), make any look tonight's look, or start a schedule for its dates. While a holiday is on, the
+  page picks up its colors.
+- **Home page**: what's on, tonight's holiday look, the next scheduled step, favorites and the
+  holidays coming up.
+- **Speed for anything that moves**: the Speed slider at the top of every page changes the look that's
+  on, live, keeping its name and direction (also Home Assistant's speed control).
 - **Favorites that learn**: star looks on the web page; the most-picked looks join them automatically.
 - **One-tap White** with warmth (kelvin) and brightness sliders; brightness also dims a running effect.
 - **Create, live**: the Create page (or the sliders button on any look) changes the look on the lights
