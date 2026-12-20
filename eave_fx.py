@@ -2875,6 +2875,7 @@ main.wrap{padding-top:18px;padding-bottom:48px}
 .hhero .stripe{position:absolute;left:0;right:0;bottom:0;height:5px;display:flex}.hhero .stripe span{flex:1}
 .crumb{display:inline-flex;align-items:center;gap:4px;color:var(--muted);text-decoration:none;font-size:14px;font-weight:600;margin-bottom:12px}
 .crumb:hover{color:var(--text)}
+.look.foot .nm{margin-bottom:34px}
 .look .pill{position:absolute;left:8px;bottom:12px;font-size:10px;font-weight:800;letter-spacing:.4px;color:#fff;background:var(--accent);border-radius:999px;padding:1px 7px}
 .addlooks{display:grid;gap:12px}
 .addlooks .grp{display:grid;gap:6px}.addlooks .grp b{font-size:13px;color:var(--muted)}
@@ -2977,7 +2978,7 @@ select.inp{max-width:100%}
 <div class="toast" id="toast" role="status"></div>
 <script>
 const ICON={meteor:"mdi-meteor",twinkle:"mdi-shimmer",chase:"mdi-arrow-right-bold",fade:"mdi-gradient-horizontal",show:"mdi-firework",flame:"mdi-fire",flicker:"mdi-candle",rainbow:"mdi-looks",breathe:"mdi-heart-pulse",static:"mdi-palette",pattern:"mdi-palette",wipe:"mdi-format-paint",scanner:"mdi-arrow-left-right",glitter:"mdi-creation-outline",ripple:"mdi-water-outline",marquee:"mdi-string-lights",wave:"mdi-waves",cycle:"mdi-palette-swatch-variant",shuffle:"mdi-shuffle-variant",fireworks:"mdi-firework",countdown:"mdi-timer-outline"};
-const HICON={"Christmas":"mdi-pine-tree","New Year":"mdi-party-popper","Valentine's":"mdi-heart","St. Patrick's":"mdi-clover","Easter":"mdi-egg-easter","Fourth of July":"mdi-flag","Independence Day":"mdi-flag","Halloween":"mdi-halloween","Thanksgiving":"mdi-turkey","Hanukkah":"mdi-candelabra","Mardi Gras":"mdi-drama-masks","Fall":"mdi-leaf-maple","Memorial Day":"mdi-flag-outline","Labor Day":"mdi-hammer-wrench","Mother's Day":"mdi-flower","Father's Day":"mdi-tie","Cinco de Mayo":"mdi-guitar-acoustic"};
+const HICON={"Christmas":"mdi-pine-tree","New Year":"mdi-party-popper","Valentine's":"mdi-heart","St. Patrick's":"mdi-clover","Easter":"mdi-egg-easter","Fourth of July":"mdi-flag","4th of July":"mdi-flag","Independence Day":"mdi-flag","Halloween":"mdi-halloween","Thanksgiving":"mdi-turkey","Hanukkah":"mdi-candelabra","Mardi Gras":"mdi-drama-masks","Fall":"mdi-leaf-maple","Memorial Day":"mdi-flag-outline","Labor Day":"mdi-hammer-wrench","Mother's Day":"mdi-flower","Father's Day":"mdi-tie","Cinco de Mayo":"mdi-guitar-acoustic"};
 const SPEEDS=[["Crawl",0.1],["Slow",0.35],["Easy",0.65],["Normal",1],["Brisk",1.6],["Fast",2.5],["Very fast",4],["Turbo",7],["Max",10]];
 const PALETTES=[["Christmas",["#ff0000","#00c040"]],["Old-fashioned",["#ff0000","#00c040","#0040ff","#ff8000","#ffc000"]],["Candy cane",["#ff0000","white"]],["Icy",["#a0d8ff","white","#4080ff"]],["Winter",["#0040ff","#a0d8ff","white"]],
   ["New Year",["#ffc000","white","#c0c0ff"]],["Valentine's",["#ff0040","#ff60a0","white"]],["St. Patrick's",["#00c040","#80ff40","#ffc000"]],["Easter",["#ffb0d0","#b0e0ff","#fff0a0","#c0ffc0"]],["Fourth of July",["#ff0000","white","#0030ff"]],
@@ -3042,7 +3043,7 @@ function renderLooks(){
     b.onclick=()=>{group=n;try{localStorage.setItem("fx-group",n)}catch(e){}history.replaceState(null,"","#looks/"+encodeURIComponent(n));renderLooks()};return b}));
   const all=allLooks(),list=group==="Favorites"?data.favorites.map(id=>all.find(l=>l.id===id)).filter(Boolean):(data.groups.find(g=>g.name===group)||{looks:[]}).looks;
   const mine=group==="My looks";
-  $("grid").replaceChildren(...list.map(l=>{const t=tile(l,{mine});if(mine){const d=el("button","corner");d.style.cssText="top:auto;bottom:10px;right:4px";d.title="Delete";d.setAttribute("aria-label","Delete "+l.name);d.append(icon("mdi-delete-outline"));
+  $("grid").replaceChildren(...list.map(l=>{const t=tile(l,{mine});if(mine){t.classList.add("foot");const d=el("button","corner");d.style.cssText="top:auto;bottom:10px;right:4px";d.title="Delete";d.setAttribute("aria-label","Delete "+l.name);d.append(icon("mdi-delete-outline"));
     d.onclick=async ev=>{ev.stopPropagation();if(!confirm("Delete "+l.name+"?"))return;if(await act("mylooks/"+encodeURIComponent(l.id)+"/delete")){await loadLooks();renderLooks()}};t.append(d)}return t}));
   if(mine&&!list.length){const em=el("div","empty");em.style.gridColumn="1/-1";em.append(el("p",null,"Nothing saved yet."),el("p","muted","Make something on Create, give it a name and press Save to My looks."));$("grid").append(em)}
   const t=$("tonight");t.replaceChildren();
@@ -3231,7 +3232,7 @@ function renderHoliday(h){
   rot.append(el("p","muted","Tap a look to start it."+(h.active?" Use the calendar icon to make it tonight's look.":"")+" The × takes it out of the rotation."));
   const gr=el("div","grid");
   const save=async ids=>{if(await act("holiday/looks?name="+encodeURIComponent(h.name),{looks:ids})){await loadLooks();route()}};
-  h.looks.map(lookById).filter(Boolean).forEach(l=>{const tl=tile(l);
+  h.looks.map(lookById).filter(Boolean).forEach(l=>{const tl=tile(l);tl.classList.add("foot");
     const x=el("button","corner");x.style.cssText="top:auto;bottom:10px;right:4px";x.title="Take out of the rotation";x.setAttribute("aria-label","Take "+l.name+" out of the rotation");x.append(icon("mdi-close"));
     x.onclick=e=>{e.stopPropagation();if(h.looks.length<2){toast("Keep at least one look");return}save(h.looks.filter(i=>i!==l.id))};tl.append(x);
     if(h.active){const tn=el("button","corner");tn.style.cssText="top:auto;bottom:10px;left:4px";const on=data.tonight&&data.tonight.id===l.id;tn.title=on?"Tonight's look":"Make this tonight's look";tn.setAttribute("aria-label",tn.title+": "+l.name);tn.append(icon(on?"mdi-calendar-check":"mdi-calendar-plus"));if(on){tn.style.opacity=1;tn.style.color="var(--accent)"}
@@ -3246,7 +3247,7 @@ function renderHoliday(h){
   const side=el("div","home");side.style.marginTop="18px";
   const hs=section("Recent nights","mdi-history");const ns=el("div","nights");
   const past=(data.nights||[]).filter(([d])=>d>=h.start&&d<=h.end).sort().reverse();
-  past.forEach(([d,id])=>{const l=lookById(id);const r=el("div","night");r.append(el("span","d",fmtDate(d)),el("span",null,l?l.name:id));ns.append(r)});
+  past.forEach(([d,id])=>{const l=lookById(id);const r=el("div","night");r.append(el("span","d",fmtDate(d)),el("span",l?null:"muted",l?l.name:id.replace(/_/g," ")+" (removed)"));ns.append(r)});
   if(!past.length)ns.append(el("p","muted",h.active?"Nothing yet this year.":"Shows here during "+h.name+"."));hs.append(ns);
   const sc=section("On a schedule","mdi-calendar-clock");const own=(data.schedules&&data.schedules.list||[]).filter(s=>s.dates&&s.dates.from<=h.end.slice(5)&&s.dates.to>=h.start.slice(5));
   sc.append(el("p","muted","Every night's sunset already starts a "+h.name+" look. Add a schedule for these dates to change times, like on later or a special look at a set time."));
