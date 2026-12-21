@@ -1098,7 +1098,7 @@ class Countdown(Effect):
         left = self.target - self.clock()
         n = self.n
         if left > 60:
-            self.tw.speed = 1.0 + 3.0 * max(0.0, 1 - (left - 60) / 240)
+            self.tw.speed = abs(self.speed) * (1.0 + 3.0 * max(0.0, 1 - (left - 60) / 240))
             return self.tw.frame(t, dt)
         if left > 10:  # the fuse: lit from the far end down to the burning tip
             tip = n * (left - 10) / 50
@@ -1134,7 +1134,7 @@ class Countdown(Effect):
         if not self.went_off and left > -60:  # open with a volley
             self.fw.finale = t
         self.went_off = True
-        self.fw.speed = 2.0 if left > -600 else 1.0
+        self.fw.speed = abs(self.speed) * (2.0 if left > -600 else 1.0)  # the Speed slider scales it
         return self.fw.frame(t, dt)
 
 
@@ -2800,13 +2800,13 @@ button{font:inherit;color:inherit}
 header{position:sticky;top:0;z-index:3;background:var(--bg)}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:14px}
 h1{font-size:20px;margin:0;font-weight:650;letter-spacing:.2px;white-space:nowrap}
-.now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.now{color:var(--muted);font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 0;text-align:right}
 .now b{color:var(--text);font-weight:600}
 .house{margin:10px 0;background:#06080b;border:1px solid #1b222c;border-radius:14px;padding:14px 14px 10px;position:relative}
 .house::before{content:"";position:absolute;left:14px;right:14px;top:29px;height:2px;background:#202833;border-radius:2px}
 canvas{display:block;width:100%;height:32px;position:relative}
 .controls{display:grid;grid-template-columns:auto auto 1fr 1fr 1fr;gap:10px 18px;align-items:center;margin:0 0 10px}
-.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand{display:flex;align-items:center;gap:10px;flex:none}
 .badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;letter-spacing:.3px;padding:3px 10px 3px 8px;border-radius:999px;color:#fff;background:var(--holgrad);text-decoration:none;white-space:nowrap;text-shadow:0 1px 2px #0008}
 .badge .mdi{font-size:15px}
 .holline{height:3px;background:var(--holgrad,var(--line));opacity:.85}
@@ -2963,7 +2963,7 @@ select.inp{max-width:100%}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px);box-shadow:0 8px 24px #0006;z-index:9}
 .toast.show{opacity:1}
 @media (max-width:860px){.ed{grid-template-columns:1fr}.stick{position:static}.scheds{grid-template-columns:1fr}}
-@media (max-width:640px){header{position:static}.controls{grid-template-columns:1fr 1fr}.controls .slider:last-child{grid-column:1/-1}nav.views a span{display:none}nav.views{justify-content:space-around}.zones{grid-template-columns:repeat(10,1fr)}}
+@media (max-width:640px){header{position:static}.top{flex-wrap:wrap;row-gap:4px}.now{flex-basis:100%;text-align:left}.controls{grid-template-columns:1fr 1fr}.controls .slider:last-child{grid-column:1/-1}nav.views a span{display:none}nav.views{justify-content:space-around}.zones{grid-template-columns:repeat(10,1fr)}}
 @media (max-width:520px){.wrap{padding:0 14px}.grid{grid-template-columns:repeat(2,1fr);gap:10px}}
 </style></head><body>
 <header><div class="wrap">

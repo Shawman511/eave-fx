@@ -975,3 +975,15 @@ def test_http_hardening(tmp_path):
         assert post("/mylooks", more) == 400
     finally:
         srv.shutdown()
+
+
+def test_countdown_follows_the_speed_slider(monkeypatch):
+    import datetime
+    mid = datetime.datetime(2026, 12, 31, 23, 58).timestamp()
+    monkeypatch.setattr(fx.Countdown, "clock", staticmethod(lambda: mid))
+    c = fx.Countdown(30, {"effect": "countdown", "colors": [[255, 0, 0]], "speed": 1})
+    c.frame(0.0, 0.1)
+    base = c.tw.speed
+    c.update({"effect": "countdown", "colors": [[255, 0, 0]], "speed": 3})
+    c.frame(0.1, 0.1)
+    assert abs(c.tw.speed - 3 * base) < 1e-9
