@@ -913,3 +913,65 @@ def test_speed_keeps_the_look_and_its_name():
     e.handle({"effect": "chase", "colors": [[255, 0, 0], "white"], "speed": -1, "name": "Candy cane chase"})
     assert w.speed("2.5") == (200, "Speed 2.5×.")
     assert e.cmd["speed"] == -2.5 and e.cmd["name"] == "Candy cane chase"
+
+
+def test_security_helpers():
+    assert fx.num("2.5") == 2.5
+    for bad in ("nan", "inf", "-inf", "1e999"):
+        with pytest.raises(ValueError):
+            fx.num(bad)
+    assert fx.clean_name("  <img src=x onerror=alert(1)>\x00\n Hi ") == "img src=x onerror=alert(1) Hi"
+    assert not fx.cross_site({}, "fx.example"), "scripts and servers (Atrium) send no Origin"
+    assert not fx.cross_site({"Origin": "https://fx.example", "Sec-Fetch-Site": "same-origin"}, "fx.example")
+    assert fx.cross_site({"Origin": "https://evil.example"}, "fx.example")
+    assert fx.cross_site({"Origin": "null"}, "fx.example")
+    assert fx.cross_site({"Sec-Fetch-Site": "same-site"}, "fx.example"), "another *.example site"
+    with pytest.raises(ValueError):
+        fx.clean_settings({"crossfade": "nan"}, 120)
+    with pytest.raises(ValueError):
+        fx.clean_tweak({"speed": "inf"})
+
+
+def test_http_hardening(tmp_path):
+    import socket
+    e = engine()
+    e.sock = type("S", (), {"sendto": lambda *a: None})()
+    w = fx.Widget(e, fx.Looks(LOOKS), state=fx.State(str(tmp_path / "s.json")))
+    srv = fx.start_http(w, 18795, set(), allowed_hosts=["127.0.0.1:18795"], frame_ancestors="'self' https://ha.example")
+    base = "http://127.0.0.1:18795"
+
+    def post(path, body=None, headers=None):
+        req = urllib.request.Request(base + path, data=body, method="POST", headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+        except urllib.error.HTTPError as err:
+            return err.code
+    try:
+        r = urllib.request.urlopen(base + "/")
+        csp = r.headers["Content-Security-Policy"]
+        page = r.read().decode()
+        assert "frame-ancestors 'self' https://ha.example" in csp
+        assert r.headers["X-Content-Type-Options"] == "nosniff"
+        import base64
+        import hashlib
+        js = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        digest = base64.b64encode(hashlib.sha256(js.encode()).digest()).decode()
+        assert "sha256-" + digest in csp, "the page's own script runs"
+        assert post("/brightness?value=50", headers={"Origin": "https://evil.example"}) == 403, "CSRF"
+        assert post("/brightness?value=50", headers={"Origin": base}) == 200
+        assert post("/brightness?value=1e999") == 400
+        assert post("/speed?value=nan") == 400
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(urllib.request.Request(base + "/looks.json", headers={"Host": "evil.example"}))
+        assert err.value.code == 421, "DNS rebinding"
+        s = socket.create_connection(("127.0.0.1", 18795), timeout=5)
+        s.sendall(b"POST /settings HTTP/1.1\r\nHost: 127.0.0.1:18795\r\nContent-Length: -1\r\n\r\n{}")
+        assert b" 400 " in s.recv(200), "a negative length doesn't hang the server"
+        s.close()
+        for i in range(fx.MAX_MINE):
+            w.state.data["mine"].append({"id": f"my-{i}", "name": f"x{i}", "effect": "chase", "colors": [[1, 2, 3]]})
+        more = json.dumps({"name": "one more", "effect": "chase", "colors": ["#ff0000"]}).encode()
+        assert post("/mylooks", more) == 400
+    finally:
+        srv.shutdown()

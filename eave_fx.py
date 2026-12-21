@@ -1616,6 +1616,7 @@ EFFECT_INFO = [
     {"id": "flame", "name": "Flame", "colors": False}, {"id": "rainbow", "name": "Rainbow", "colors": False},
 ]
 MAX_CUSTOM_COLORS = 12
+MAX_MINE = 100  # saved looks (keeps the state file small)
 MAX_SPEED = 10.0
 MAX_BLOCK = 20
 
@@ -1646,11 +1647,25 @@ def live_speed(engine, value):
     if not cur:
         raise ValueError("nothing moving to speed up: start a look first")
     sign = -1 if float(cur.get("speed", 1)) < 0 else 1
-    t = clean_tweak({"speed": sign * abs(float(value))})
+    t = clean_tweak({"speed": sign * abs(num(value))})
     if cur.get("name"):
         t["name"] = cur["name"]
     engine.tweak(t)
     return t["speed"]
+
+
+def num(x):
+    """float(x), but only a real, finite number (no nan, inf or 1e999)."""
+    v = float(x)
+    if not math.isfinite(v):
+        raise ValueError(f"{x!r} isn't a number")
+    return v
+
+
+def clean_name(x, limit=40):
+    """A name people typed: no control characters or angle brackets, trimmed, at most `limit`."""
+    t = re.sub(r"[\x00-\x1f\x7f<>]", "", str(x)).strip()
+    return re.sub(r"\s+", " ", t)[:limit].strip()
 
 
 def clean_tweak(body):
@@ -1671,16 +1686,16 @@ def clean_tweak(body):
         elif out.get("effect", "") not in ("flame", "rainbow"):
             raise ValueError("pick at least one color")
     if body.get("speed") is not None:
-        sp = max(-MAX_SPEED, min(MAX_SPEED, float(body["speed"])))
+        sp = max(-MAX_SPEED, min(MAX_SPEED, num(body["speed"])))
         out["speed"] = round(sp if abs(sp) >= 0.02 else math.copysign(0.02, sp or 1), 3)
     if body.get("block") is not None:
         out["block"] = max(1, min(MAX_BLOCK, int(body["block"])))
     if body.get("blend") is not None:
-        out["blend"] = round(max(0.0, min(1.0, float(body["blend"]))), 2)
+        out["blend"] = round(max(0.0, min(1.0, num(body["blend"]))), 2)
     if body.get("brightness") is not None:
-        out["brightness"] = max(1, min(100, int(float(body["brightness"]))))
+        out["brightness"] = max(1, min(100, int(num(body["brightness"]))))
     if body.get("name"):
-        out["name"] = str(body["name"]).strip()[:40]
+        out["name"] = clean_name(body["name"])
     return out
 
 
@@ -1713,11 +1728,11 @@ def clean_settings(body, zones):
             d = [x for x in re.split(r"[\s,]+", d.strip()) if x]
         st["dark"] = sorted({int(z) for z in d if 0 <= int(z) < zones})
     if "crossfade" in body:
-        st["crossfade"] = round(max(0.0, min(5.0, float(body["crossfade"]))), 1)
+        st["crossfade"] = round(max(0.0, min(5.0, num(body["crossfade"]))), 1)
     if "white_k" in body:
-        st["white_k"] = max(1500, min(9000, int(float(body["white_k"]))))
+        st["white_k"] = max(1500, min(9000, int(num(body["white_k"]))))
     if "brightness" in body:
-        st["brightness"] = max(1, min(100, int(float(body["brightness"]))))
+        st["brightness"] = max(1, min(100, int(num(body["brightness"]))))
     return st
 
 
@@ -1732,8 +1747,8 @@ def change_settings(engine, state, body):
 
 def set_white(engine, kelvin=None, brightness=None):
     """One-tap white at a color temperature and brightness. Returns False if it couldn't be done."""
-    k = max(1500, min(9000, int(float(kelvin or engine.white_k))))
-    b = max(1, min(100, int(float(brightness or engine.brightness))))
+    k = max(1500, min(9000, int(num(kelvin or engine.white_k))))
+    b = max(1, min(100, int(num(brightness or engine.brightness))))
     engine.white_k = k
     if engine.mode == "homeassistant":
         return bool(engine.request and engine.request({"script": "eave_white", "variables": {"kelvin": k, "brightness": b}}))
@@ -1745,7 +1760,7 @@ def set_white(engine, kelvin=None, brightness=None):
 
 def set_level(engine, value):
     """Brightness 1-100 for whatever is on: the running effect, or the white look."""
-    v = max(1, min(100, int(float(value))))
+    v = max(1, min(100, int(num(value))))
     if engine.mode == "homeassistant":
         engine.brightness = v
         if engine.cmd is None:  # a still white look from Home Assistant
@@ -1806,7 +1821,7 @@ def clean_schedule(body, looks, have_sun=True):
     """Check a schedule from the web page. Raises ValueError with a message people can act on."""
     if not isinstance(body, dict):
         raise ValueError("expected a JSON object")
-    name = str(body.get("name") or "").strip()[:40]
+    name = clean_name(body.get("name") or "")
     if not name:
         raise ValueError("give the schedule a name")
     days = sorted({int(d) for d in body.get("days") or [] if 0 <= int(d) <= 6})
@@ -1823,7 +1838,7 @@ def clean_schedule(body, looks, have_sun=True):
             if not have_sun:
                 raise ValueError("sunrise and sunset need the house's location (FX_LATITUDE and FX_LONGITUDE)")
             step["sun"] = s["sun"]
-            step["offset"] = max(-180, min(180, int(float(s.get("offset") or 0))))
+            step["offset"] = max(-180, min(180, int(num(s.get("offset") or 0))))
         else:
             m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(s.get("at") or "").strip())
             if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
@@ -1839,9 +1854,9 @@ def clean_schedule(body, looks, have_sun=True):
                 raise ValueError(f"no look {s.get('look')!r}")
             step["look"] = look["id"]
         if do == "white" and s.get("kelvin"):
-            step["kelvin"] = max(1500, min(9000, int(float(s["kelvin"]))))
+            step["kelvin"] = max(1500, min(9000, int(num(s["kelvin"]))))
         if do in ("look", "white", "tonight", "resume") and s.get("brightness"):
-            step["brightness"] = max(1, min(100, int(float(s["brightness"]))))
+            step["brightness"] = max(1, min(100, int(num(s["brightness"]))))
         steps.append(step)
     if not steps:
         raise ValueError("add at least one step")
@@ -2599,7 +2614,7 @@ class Widget:
     def level(self, value):
         if not set_level(self.e, value):
             return 503, "Not connected to Home Assistant, so brightness couldn't be set."
-        return 200, f"Brightness {int(float(value))}%."
+        return 200, f"Brightness {int(num(value))}%."
 
     def speed(self, value):
         sp = live_speed(self.e, value)
@@ -2687,6 +2702,9 @@ class Widget:
             return 400, "Pick at least one color."
         look = {k: c[k] for k in ("name", "effect", "colors", "speed", "block", "blend", "brightness") if k in c}
         look["swatch"] = [color_hex(x) for x in c.get("colors", [])][:8]
+        if len(self.state.data["mine"]) >= MAX_MINE and not any(
+                l.get("name", "").lower() == look["name"].lower() for l in self.state.data["mine"]):
+            return 400, f"My looks is full ({MAX_MINE}). Delete one first."
         saved = self.state.save_mine(look)
         self.looks.set_mine(self.state.data["mine"])
         with self.e.lock:  # the running look is this one now: show its saved name
@@ -2771,7 +2789,7 @@ PAGE = r"""<!doctype html>
 <meta name="color-scheme" content="dark light">
 <title>Eave lights</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23ffb347' d='M12 3 2 12h3v8h14v-8h3z'/></svg>">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css" integrity="sha384-HphS8cQyN+eYiJ5PMbzShG6qZdRtvHPVLPkYb8JwMkmNgaIxrFVDhQe3jIbq3EZ2" crossorigin="anonymous" referrerpolicy="no-referrer">
 <style>
 :root{--bg:#0d1015;--panel:#151a21;--card:#1a2029;--line:#262e3a;--text:#e9edf2;--muted:#8d97a6;--accent:#7aa7ff;--star:#ffc24a;--danger:#ff6b6b}
 @media (prefers-color-scheme: light){:root{--bg:#f3f5f8;--panel:#fff;--card:#fff;--line:#e1e5eb;--text:#1a1f26;--muted:#5f6876;--accent:#2f6fe0;--star:#e0a000;--danger:#d93838}}
@@ -3389,20 +3407,48 @@ async function poll(){
 async function loadLooks(){data=await (await fetch("looks.json",{cache:"no-store"})).json()}
 async function refresh(){try{await loadLooks();if(view==="looks"||view==="home"||view==="holidays")route()}catch(e){}}
 setInterval(refresh,300000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh()});
-(async()=>{route();await loadLooks();route();poll()})();
+(async()=>{route();poll();for(let n=0;;n++){try{await loadLooks();break}catch(e){$("now").textContent="Can't reach the engine, trying again…";await new Promise(r=>setTimeout(r,Math.min(15000,2000*(n+1))))}}route()})();
 </script></body></html>
 """
 
 
 # Changes whenever the page changes; open pages compare it and reload themselves after an update.
 PAGE_VERSION = __import__("hashlib").sha256(PAGE.encode("utf-8")).hexdigest()[:10]
+_SCRIPT_HASH = __import__("base64").b64encode(__import__("hashlib").sha256(
+    PAGE.split("<script>", 1)[1].split("</script>", 1)[0].encode("utf-8")).digest()).decode()
 
 
-def start_http(widget, port, action_hosts):
+def security_headers(frame_ancestors="'self'"):
+    """Headers for every response. The page may only run its own script, load the icon font,
+    talk to this engine and be framed by `frame_ancestors` (Home Assistant's dashboard)."""
+    csp = ("default-src 'none'; script-src 'sha256-" + _SCRIPT_HASH + "'; style-src 'unsafe-inline' "
+           "https://cdn.jsdelivr.net; font-src https://cdn.jsdelivr.net; img-src data:; connect-src 'self'; "
+           "base-uri 'none'; form-action 'none'; frame-ancestors " + frame_ancestors)
+    return {"Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+            "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=(), usb=(), payment=()"}
+
+
+def cross_site(headers, host):
+    """True when a browser sent this request from another site (a page elsewhere trying to press
+    the buttons: CSRF). Requests from scripts and other servers (Atrium) send neither header."""
+    origin = headers.get("Origin")
+    if origin:
+        from urllib.parse import urlsplit
+        return origin == "null" or urlsplit(origin).netloc.lower() != (host or "").lower()
+    return headers.get("Sec-Fetch-Site", "").lower() in ("cross-site", "same-site")
+
+
+def start_http(widget, port, action_hosts, allowed_hosts=None, frame_ancestors="'self'"):
+    """allowed_hosts: Host header values to answer (empty: any), against DNS rebinding."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    allowed = {h.strip().lower() for h in (allowed_hosts or []) if h.strip()}
+    extra = security_headers(frame_ancestors)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "eave_fx"
+        sys_version = ""
+        timeout = 20  # seconds a connection may sit idle or half-sent
 
         def _send(self, code, body, ctype="application/json"):
             data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
@@ -3410,10 +3456,29 @@ def start_http(widget, port, action_hosts):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in extra.items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
+        def _host_ok(self):
+            if allowed and (self.headers.get("Host") or "").lower() not in allowed:
+                self._send(421, {"message": "unknown host"})
+                return False
+            return True
+
+        def _body(self, limit):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise ValueError("bad Content-Length") from None
+            if n < 0 or n > limit:
+                raise ValueError("body too large")
+            return self.rfile.read(n) if n else b""
+
         def do_GET(self):
+            if not self._host_ok():
+                return
             path = self.path.split("?")[0]
             if path == "/dashboard.json":
                 self._send(200, widget.dashboard())
@@ -3432,32 +3497,28 @@ def start_http(widget, port, action_hosts):
             from urllib.parse import parse_qs, unquote, urlsplit
             u = urlsplit(self.path)
             path, q = unquote(u.path), {k: v[-1] for k, v in parse_qs(u.query).items()}
+            if not self._host_ok():
+                return
             if action_hosts and self.client_address[0] not in action_hosts:
                 log.warning("refused %s from %s", path, self.client_address[0])
                 return self._send(403, {"message": "Buttons aren't allowed from this address (FX_HTTP_ACTION_HOSTS)."})
+            if cross_site(self.headers, self.headers.get("Host")):
+                log.warning("refused cross-site %s (Origin %s)", path, self.headers.get("Origin"))
+                return self._send(403, {"message": "Buttons only work from this page."})
             try:
                 if path.startswith("/actions/") or path.startswith("/looks/"):
                     code, msg = widget.start(path.split("/", 2)[2])
                 elif path == "/custom":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 8192:
-                        raise ValueError("body too large")
-                    code, msg = widget.custom(json.loads(self.rfile.read(n) or b"{}"))
+                    code, msg = widget.custom(json.loads(self._body(8192) or b"{}"))
                 elif path.startswith("/stars/"):
                     code, msg = widget.star(path[len("/stars/"):])
                 elif path in ("/tweak", "/mylooks", "/settings"):
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 8192:
-                        raise ValueError("body too large")
-                    body = json.loads(self.rfile.read(n) or b"{}")
+                    body = json.loads(self._body(8192) or b"{}")
                     code, msg = {"/tweak": widget.tweak, "/mylooks": widget.save_mine, "/settings": widget.settings}[path](body)
                 elif path.startswith("/mylooks/") and path.endswith("/delete"):
                     code, msg = widget.delete_mine(path[len("/mylooks/"):-len("/delete")])
                 elif path == "/schedules":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 16384:
-                        raise ValueError("body too large")
-                    code, msg = widget.save_schedule(json.loads(self.rfile.read(n) or b"{}"))
+                    code, msg = widget.save_schedule(json.loads(self._body(16384) or b"{}"))
                 elif path == "/schedules/skip":
                     code, msg = widget.skip_today(q.get("on", "1") not in ("0", "false", "off"))
                 elif path.startswith("/schedules/") and path.count("/") == 3:
@@ -3468,10 +3529,7 @@ def start_http(widget, port, action_hosts):
                 elif path == "/tonight":
                     code, msg = widget.tonight()
                 elif path == "/holiday/looks":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n > 8192:
-                        raise ValueError("body too large")
-                    code, msg = widget.holiday_looks(q.get("name", ""), json.loads(self.rfile.read(n) or b"{}"))
+                    code, msg = widget.holiday_looks(q.get("name", ""), json.loads(self._body(8192) or b"{}"))
                 elif path == "/holiday/tonight":
                     code, msg = widget.holiday_tonight(q.get("look", ""))
                 elif path == "/white":
@@ -3482,8 +3540,11 @@ def start_http(widget, port, action_hosts):
                     code, msg = widget.speed(q.get("value", "1"))
                 else:
                     code, msg = 404, "not found"
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, ArithmeticError, RecursionError) as exc:
                 code, msg = 400, f"Bad value: {exc}"
+            except Exception:  # never drop the connection on a surprise
+                log.exception("POST %s", path)
+                code, msg = 500, "Something went wrong."
             self._send(code, {"message": msg})
 
         def log_message(self, fmt, *args):
@@ -3592,7 +3653,9 @@ def main():
         if a.http_port:
             links = json.loads(a.links) if a.links.strip() else []
             hosts = {h.strip() for h in a.action_hosts.split(",") if h.strip()}
-            start_http(Widget(engine, looks, links, a.public_url, state, sched), a.http_port, hosts)
+            start_http(Widget(engine, looks, links, a.public_url, state, sched), a.http_port, hosts,
+                       allowed_hosts=env("FX_HTTP_HOSTS", "").split(","),
+                       frame_ancestors=env("FX_FRAME_ANCESTORS", "'self'"))
         elif not a.mqtt_host:
             p.error("nothing to do: set MQTT_HOST and/or FX_HTTP_PORT")
         if not a.test:
