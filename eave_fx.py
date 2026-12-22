@@ -3394,7 +3394,7 @@ async function poll(){
     if(version&&f.v&&f.v!==version){location.reload();return}
     version=version||f.v;lastFrame=f;draw(f);
     const was=current;current=f.look;curCmd=f.cmd;whiteOn=f.white_on;lightsOff=f.look==="Lights off";
-    const now=$("now");now.replaceChildren();now.append(el("b",null,f.look),(f.effect?" · "+f.effect:"")+(f.fps?" · "+f.fps+" fps":""));
+    const now=$("now");now.replaceChildren();const spd=f.cmd&&f.effect&&f.effect!=="static"&&f.effect!=="pattern"?Math.abs(+(f.cmd.speed??1)):null;now.append(el("b",null,f.look),(f.effect?" · "+f.effect:"")+(spd!=null&&isFinite(spd)?" · "+(+spd.toFixed(1))+"× speed":""));
     $("white").classList.toggle("on",f.look==="Normal (white)");
     const p=$("power");p.querySelector("span").textContent=lightsOff?"On":"Off";p.title=lightsOff?"Turn back on with the last look":"Turn the lights off";p.classList.toggle("on",lightsOff);
     if(dragging!=="k"&&f.kelvin&&document.activeElement!==$("kelvin")){$("kelvin").value=f.kelvin;showK()}
